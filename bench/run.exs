@@ -70,21 +70,31 @@ end
 # Median of 15 rounds, alternating the two so drift hits both alike.
 only = System.argv()
 
-for {name, {n, f}} <- cases, only == [] or Enum.any?(only, &String.contains?(name, &1)) do
-  {b, r} = {f.(WithBlood), f.(WithRust)}
-  if b != r, do: raise("#{name}: #{inspect(b, limit: 5)} is not #{inspect(r, limit: 5)}")
+measured =
+  for {name, {n, f}} <- cases, only == [] or Enum.any?(only, &String.contains?(name, &1)) do
+    {b, r} = {f.(WithBlood), f.(WithRust)}
+    if b != r, do: raise("#{name}: #{inspect(b, limit: 5)} is not #{inspect(r, limit: 5)}")
 
-  # A fresh process per measurement, so garbage from one cannot slow the next.
-  time = fn m ->
-    Task.async(fn -> elem(:timer.tc(fn -> for(_ <- 1..n, do: f.(m)) end), 0) / n end)
-    |> Task.await(:infinity)
+    # A fresh process per measurement, so garbage from one cannot slow the next.
+    time = fn m ->
+      Task.async(fn -> elem(:timer.tc(fn -> for(_ <- 1..n, do: f.(m)) end), 0) / n end)
+      |> Task.await(:infinity)
+    end
+
+    rounds = for _ <- 1..15, do: {time.(WithBlood), time.(WithRust)}
+    median = fn i -> rounds |> Enum.map(&elem(&1, i)) |> Enum.sort() |> Enum.at(7) end
+    {b, r} = {median.(0), median.(1)}
+
+    report.(name, b, r)
+    {b, r}
   end
 
-  rounds = for _ <- 1..15, do: {time.(WithBlood), time.(WithRust)}
-  median = fn i -> rounds |> Enum.map(&elem(&1, i)) |> Enum.sort() |> Enum.at(7) end
-  {b, r} = {median.(0), median.(1)}
-
-  report.(name, b, r)
+if only == [] do
+  ratios = for {b, r} <- measured, do: b / r
+  mean = :math.exp(Enum.sum_by(ratios, &:math.log/1) / length(ratios))
+  IO.puts("geometric mean of the ratios: #{Float.round(mean, 3)}")
+  {b, r} = Enum.unzip(measured)
+  report.("one call of each", Enum.sum(b), Enum.sum(r))
 end
 
 # One value read by many processes at once, which shows what its reference count costs.

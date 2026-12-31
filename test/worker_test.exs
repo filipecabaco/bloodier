@@ -47,6 +47,47 @@ defmodule Bloodier.WorkerTest do
     assert us in 590_000..3_000_000
   end
 
+  test "work stops when its caller dies", %{tmp_dir: dir} do
+    # Each program answers once, and would then be busy for as long as the test may take.
+    script = """
+    #{@ready}
+    head -c 7 <&3 >/dev/null; printf '\\000\\000\\000\\003\\000\\203\\152' >&4
+    head -c 7 <&3 >/dev/null; exec sleep 60
+    """
+
+    server = worker(dir, script)
+    me = self()
+
+    # The one that dies is new to the program, or made the call before too.
+    for calls <- [1, 2] do
+      if calls == 1, do: assert({:ok, _, _} = call(server))
+      caller = spawn(fn -> for _ <- 1..calls, do: send(me, {:answered, call(server)}) end)
+      if calls == 2, do: assert_receive({:answered, {:ok, _, _}}, 5_000)
+      Process.sleep(20)
+      assert %{busy: 1} = GenServer.call(server, :status)
+
+      Process.exit(caller, :kill)
+      Process.sleep(20)
+      assert %{busy: 0} = GenServer.call(server, :status)
+    end
+  end
+
+  test "a caller that dies after its answer does no harm", %{tmp_dir: dir} do
+    script = """
+    #{@ready}
+    while true; do
+      [ "$(head -c 7 <&3 | wc -c)" -eq 7 ] || exit
+      printf '\\000\\000\\000\\003\\000\\203\\152' >&4
+    done
+    """
+
+    server = worker(dir, script)
+    {:ok, _, port} = Task.await(Task.async(fn -> call(server) end))
+    Process.sleep(20)
+    assert %{busy: 0, starting: 0} = GenServer.call(server, :status)
+    assert {:ok, _, ^port} = call(server)
+  end
+
   test "a program that cannot start says why", %{tmp_dir: dir} do
     for {script, opts, why} <- [
           {"exit 97", [], ~r/more than `max_memory:`/},

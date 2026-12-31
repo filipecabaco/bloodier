@@ -33,9 +33,20 @@ defmodule Bench.WithBlood do
       }
   }
 
-  pub fn join(parts: Vec<str>) -> str { std.text.join(parts, ",") }
+  pub fn join(parts: [view str]) -> Vec<u8> {
+      let size: u64 = parts.len()
+      for p in parts { size += p.len() }
+      let out = Vec.with_capacity<u8>(size)
+      let first = true
+      for p in parts {
+          if !first { out.push(44) }
+          first = false
+          out.push_bytes(p)
+      }
+      out
+  }
 
-  pub fn frequencies(words: Vec<str>) -> Map<str, u64> {
+  pub fn frequencies(words: [view str]) -> Map<str, u64> {
       let out: Map<str, u64> = Map.new()
       for w in words { out.update_or_insert_str(w, || 1, |mut n| n += 1) }
       out

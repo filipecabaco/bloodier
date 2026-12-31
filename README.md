@@ -93,8 +93,8 @@ It needs Elixir 1.18 and OTP 26 or newer, on macOS 15 with Apple silicon, or on 
 
 | | Add | A call costs | If the code crashes |
 |---|---|---|---|
-| NIF | nothing, it is the default | about 0.03 µs | a trap raises; a stack overflow or a fault in C ends the VM |
-| Port | `port: true` | 10 to 13 µs | the caller gets a `Bloodier.PortError` |
+| NIF | nothing, it is the default | 0.02 to 0.03 µs | a trap raises; a stack overflow or a fault in C ends the VM |
+| Port | `port: true` | 8 to 12 µs | the caller gets a `Bloodier.PortError` |
 | Program | `use Bloodier.Program` | starting a program | you get its exit status |
 | Node | the `erl_dist` package to a Blood program | about 40 µs on one machine | callers exit with `:noconnection`, as with any node |
 
@@ -181,17 +181,27 @@ overflow checks on in both). Below 1 means Bloodier was faster:
 
 | | |
 |---|---|
-| Faster, 0.62 to 0.94 | adding two integers, scaling 10,000 maps, splitting text, counting words, four regex tests, a kept regex |
-| Equal, within 3% | xor over a 1 MB binary, a kept table |
-| Slower | summing 100,000 floats (1.05), a kept counter (1.10), joining strings (1.14), an integer loop (1.14), upcasing a 1 MB binary (1.33) |
+| Faster, 0.60 to 0.93 | adding two integers, scaling 10,000 maps, splitting and joining text, counting words, four regex tests |
+| Equal, within 3% | xor over a 1 MB binary, a kept regex |
+| Slower | a kept table and a kept counter (1.06), summing 100,000 floats (1.11), an integer loop (1.15), upcasing a 1 MB binary (1.37) |
 | Much slower | one regex, `[5-9][0-9][0-9]ms` (5.3), where Blood's regex engine is the cause |
 
-A kept table that 18 processes read at once took 0.7 of Rustler's time per read: reads scale with the processes.
-Parallel loops ran 9 times as fast on 18 cores. Calling an Elixir function from a NIF takes about 3 µs,
-and starting a call that can do so about 6 µs (`bench/modes.exs`).
+The geometric mean of the seventeen is 0.99, so on average the two are level.
 
-After an edit, `mix compile` took 1.0 s, against 0.9 s for the Rust crate. Blood's compiler needs 0.27 s of
-it, Mix 0.4 s, and macOS 0.2 s to check any new library.
+A kept table that 18 processes read at once took 0.7 of Rustler's time per read: reads scale with the processes.
+
+What it costs to get to native code and back (`bench/modes.exs` and `bench/build.exs`). Where Rustler has no such
+feature, the Rust version is what you would write yourself:
+
+| | Bloodier | Rust |
+|---|---|---|
+| A small call to a function that may get a large input | 0.02 µs, `above:` | 6.4 µs, `DirtyCpu` |
+| The same from 16 processes at once | 0.17 µs | 83 µs |
+| A NIF that can call Elixir functions, and each call | 6.2 µs and 2.9 µs | 11.6 µs and 3.3 µs |
+| A process outside the VM | 8.0 µs, sandboxed, with limits (12 if each call is from a new process) | 5.9 µs, a plain program and GenServer |
+| A million numbers on 18 cores | 14.7 ms | 12.8 ms |
+| From an edit to its result | 1.1 s | 1.1 s |
+| The first build | 5.3 s | 4.7 s |
 
 [usage-rules.md](usage-rules.md) says how to write Blood that runs this fast.
 

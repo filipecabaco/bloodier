@@ -59,8 +59,8 @@ allow it [not_allowed]
 <div class="main">
 <div class="scroll"><table>
 <tr><th></th><th>A call costs</th><th>If the code crashes</th><th>Good for</th></tr>
-<tr><td>NIF, the default</td><td>about 0.03 µs</td><td>a trap raises; a stack overflow or a fault in C ends the VM</td><td>small, frequent calls to code you trust</td></tr>
-<tr><td><code>port: true</code></td><td>10 to 13 µs</td><td><b class="y">the caller gets an error</b></td><td>long-running work, C code, input you do not trust</td></tr>
+<tr><td>NIF, the default</td><td>0.02 to 0.03 µs</td><td>a trap raises; a stack overflow or a fault in C ends the VM</td><td>small, frequent calls to code you trust</td></tr>
+<tr><td><code>port: true</code></td><td>8 to 12 µs</td><td><b class="y">the caller gets an error</b></td><td>long-running work, C code, input you do not trust</td></tr>
 <tr><td><code>Bloodier.Program</code></td><td>starting a program</td><td><b class="y">you get its exit status</b></td><td>streams of any size, tools you already have</td></tr>
 <tr><td>A node, with <code>erl_dist</code></td><td>about 40 µs, same machine</td><td><b class="y">callers exit with <code>:noconnection</code></b></td><td>a service in Blood on a machine without Erlang</td></tr>
 </table></div>
@@ -282,7 +282,7 @@ iex&gt; Rows.each_row("a,b", yes)
   expected: true or false
   got: :yes</b></pre></div>
 </div>
-<p style="margin-top:28px">Pass a function where Blood asks for one. It runs in the process that made the call, so <code>self()</code> is yours. If it raises, the Blood code stops and you see your own exception. Each call back takes about 3 µs in a NIF and 9 µs in a port. The Blood side waits on a thread of its own, so it never holds up a scheduler.</p>
+<p style="margin-top:28px">Pass a function where Blood asks for one. It runs in the process that made the call, so <code>self()</code> is yours. If it raises, the Blood code stops and you see your own exception. Each call back takes about 3 µs in a NIF and 8 µs in a port. The Blood side waits on a thread of its own, so it never holds up a scheduler.</p>
 </div></div></section>
 
 <section><div class="in">
@@ -334,7 +334,7 @@ iex&gt; Search.count("user", "x")
   expected: a Matcher reference, made by this module since it was last compiled
   got: "user"</b></pre></div>
 <div class="two" style="margin-top:28px">
-<div><p>Name a type in <code>refs:</code> and Elixir gets a reference to it, freed once no process holds it. In the benchmark, keeping a compiled regex took a one-line match from 6 µs to under 0.09 µs.</p></div>
+<div><p>Name a type in <code>refs:</code> and Elixir gets a reference to it, freed once no process holds it. In the benchmark, keeping a compiled regex took a one-line match from 6 µs to under 0.1 µs.</p></div>
 <div><p>There is no wrapper or lock to write. Any number of processes read at once: 18 of them made 27 million reads a second, in a test on 18 cores. If some function takes the type as <code>mut</code>, Bloodier adds the lock, and calls that lock several values cannot wait on each other forever.</p></div>
 </div>
 <div class="two" style="margin-top:28px">
@@ -477,10 +477,28 @@ end</pre></div>
 <div class="main">
 <p>The same functions, each written for speed, median of 15 rounds, averaged over two runs. Each number is Bloodier's time divided by Rustler's, and the line marks Rustler. Shorter is faster.</p>
 <div id="bars"></div>
-<p class="soft" style="margin-top:16px">Apple Silicon Mac, OTP 29, Blood 0.0.28, Rustler crate 0.37.4, generic CPU target, integer overflow checks on in both. Run it yourself from <code>bench/</code>.</p>
+<p class="soft" style="margin-top:16px">Apple Silicon Mac, OTP 29, Blood 0.0.28, Rustler crate 0.39.0, generic CPU target, integer overflow checks on in both. Run it yourself from <code>bench/</code>.</p>
+<p>On average the two are level: the geometric mean of the seventeen is 0.99.</p>
 <p>Where it loses: the last search is slow inside Blood's regex engine, which struggles when a pattern opens with a digit range. Put a space in front of that pattern and Blood takes about half of Rust's time. Upcasing copies the binary and then edits it, where Rust does both in one pass. The sum has to add floats in order in both languages, and the two loops differ by less than a nanosecond a step.</p>
-<p>With many readers the gap grows. When 18 processes looked up words in one kept table, Bloodier took 0.7 of Rustler's time.</p>
-<div class="scroll"><table style="margin-top:28px">
+<p>With many readers Blood pulls ahead. When 18 processes looked up words in one kept table, Bloodier took 0.7 of Rustler's time.</p>
+<h3 style="margin-top:36px">The cost around the code</h3>
+<p>What it takes to get to native code and back, with the same work on both sides. Where Rustler has no such feature, the Rust version is what you would write yourself.</p>
+<div class="scroll"><table>
+<tr><th></th><th>Bloodier</th><th>Rustler</th></tr>
+<tr><td>A small call to a function that may get a large input</td><td><b class="y">0.02 µs</b></td><td>6.4 µs</td></tr>
+<tr><td>The same from 16 processes at once</td><td><b class="y">0.17 µs</b></td><td>83 µs</td></tr>
+<tr><td>A call that can call Elixir functions</td><td><b class="y">6.2 µs</b></td><td>11.6 µs, written by hand</td></tr>
+<tr><td>Each function it calls</td><td><b class="y">2.9 µs</b></td><td>3.3 µs</td></tr>
+<tr><td>A call to a process outside the VM</td><td>8.0 µs, sandboxed, with limits. 12 if each call is from a new process</td><td><b class="y">5.9 µs, a plain program and GenServer</b></td></tr>
+<tr><td>The same with 1 MB</td><td>332 µs</td><td><b class="y">281 µs</b></td></tr>
+<tr><td>A million numbers on 18 cores</td><td>14.7 ms, 9 times as fast as on one</td><td><b class="y">12.8 ms, 11 times</b></td></tr>
+<tr><td>From an edit to its result</td><td>1.1 s</td><td>1.1 s</td></tr>
+<tr><td>The first build</td><td>5.3 s</td><td><b class="y">4.7 s</b></td></tr>
+<tr><td>One call of each of the seventeen functions</td><td>28.0 ms, of which that one regex takes 10.0</td><td><b class="y">19.4 ms, of which it takes 1.9</b></td></tr>
+</table></div>
+<p class="soft" style="margin-top:16px">A function that may get a large input runs on a dirty scheduler in Rustler, whatever the input. Bloodier decides for each call, with <code>schedule: {:dirty_cpu, above: 16_384}</code>.</p>
+<h3 style="margin-top:36px">What each one gives you</h3>
+<div class="scroll"><table>
 <tr><th></th><th>Bloodier</th><th>Rustler</th></tr>
 <tr><td>Code inside the Elixir module</td><td><b class="y">Yes</b></td><td>No, a separate crate</td></tr>
 <tr><td>Elixir stubs, docs and specs</td><td><b class="y">Generated</b></td><td>Stubs written by hand</td></tr>
@@ -494,7 +512,6 @@ end</pre></div>
 <tr><td>Native code calls Elixir functions</td><td><b class="y">Yes, and waits for the result</b></td><td>No, it can send messages</td></tr>
 <tr><td>Native tests in ExUnit</td><td><b class="y">Built in</b></td><td>Run <code>cargo test</code> separately</td></tr>
 <tr><td>Precompiled binaries</td><td>Built in, 5 platforms</td><td><code>rustler_precompiled</code>, more platforms and Windows</td></tr>
-<tr><td>Rebuild after a small edit</td><td>1.0 s, of which Mix takes 0.4 s</td><td><b class="y">0.9 s</b></td></tr>
 <tr><td>Library size for these functions</td><td>2.8 MB, in two libraries</td><td><b class="y">2.3 MB</b></td></tr>
 <tr><td>References to native values</td><td>Yes, anywhere in a value, with locks added for you</td><td>Yes, anywhere in a value, with locks you write</td></tr>
 <tr><td>Zero-copy binaries</td><td>Arguments yes, results take one copy</td><td><b class="y">Both ways</b></td></tr>
@@ -519,7 +536,7 @@ end</pre></div>
 <script>
 {
 const $=i=>document.getElementById(i);
-$('bars').innerHTML=[['Count 20,000 words',0.70],['Regex ERROR|WARN, 4.5 MB log',0.62],['Add two integers',0.72],['Compile a regex, match one line',0.73],['Regex ERROR',0.86],['Scale 10,000 maps',0.88],['Split text into 20,000 strings',0.89],['Kept regex, match one line',0.94],['Look up a word in a kept table',0.99],['Regex for email addresses',0.93],['Xor a 1 MB binary',1.00],['Join 20,000 strings',1.14],['Add to a kept counter',1.10],['Compute (Collatz to 100,000)',1.14],['Sum a list of 100,000 floats',1.05],['Upcase a 1 MB binary',1.33],['Regex [5-9][0-9][0-9]ms',5.30]].sort((a,b)=>a[1]-b[1]).map(([n,x])=>`<div class="row"><span>${n}</span><b>${x.toFixed(2)}×</b><div class="track"><div style="width:${x*18}%"></div></div></div>`).join('');
+$('bars').innerHTML=[['Count 20,000 words',0.64],['Regex ERROR|WARN, 4.5 MB log',0.60],['Add two integers',0.68],['Compile a regex, match one line',0.72],['Regex ERROR',0.79],['Scale 10,000 maps',0.87],['Split text into 20,000 strings',0.90],['Kept regex, match one line',1.02],['Look up a word in a kept table',1.06],['Regex for email addresses',0.93],['Xor a 1 MB binary',1.00],['Join 20,000 strings',0.83],['Add to a kept counter',1.06],['Compute (Collatz to 100,000)',1.15],['Sum a list of 100,000 floats',1.11],['Upcase a 1 MB binary',1.37],['Regex [5-9][0-9][0-9]ms',5.28]].sort((a,b)=>a[1]-b[1]).map(([n,x])=>`<div class="row"><span>${n}</span><b>${x.toFixed(2)}×</b><div class="track"><div style="width:${x*18}%"></div></div></div>`).join('');
 }
 </script>
 </body>

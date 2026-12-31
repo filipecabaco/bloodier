@@ -55,7 +55,7 @@ the depth comes from input you do not control, use a loop with a list of what is
 
 ## Ports
 
-- Arguments and results are copied, and a call costs 10 to 13 µs.
+- Arguments and results are copied, and a call costs 8 to 12 µs.
 - One process runs one call at a time.
 - Nothing is sent to Elixir outside of a call.
 - On macOS, a process that detaches itself twice, as daemons do, outlives its port. The default sandbox does not

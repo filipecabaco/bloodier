@@ -7,7 +7,7 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-rustler = "0.37"
+rustler = "0.39"
 regex = "1"
 
 # Blood traps on integer overflow, so Rust checks for it here too.

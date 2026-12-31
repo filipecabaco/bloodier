@@ -15,11 +15,13 @@ defmodule Bloodier.Port.Worker do
   #
   #   * `:starting`
   #   * `:idle`
-  #   * `:busy`, for the caller `pid`, which `monitor` watches and `reply_to` reaches, until
-  #     `deadline`. `asked?` says that it waits for a function of the caller.
+  #   * `:busy`, for the caller `pid`, which `reply_to` reaches, until `deadline`. `asked?` says
+  #     that it waits for a function of the caller.
   #
   # `left` is how many more calls it may run. `timer` outlives a call, since most end long before
-  # it goes off, and one for each would cost more than the rest of the work here.
+  # it goes off, and one for each would cost more than the rest of the work here. `monitor` watches
+  # `pid` and outlives a call too, for the next one from the same process: to start and to stop
+  # watching each wake the caller, which took a third of the time of a call.
   use GenServer
 
   require Logger
@@ -137,8 +139,9 @@ defmodule Bloodier.Port.Worker do
 
   # Nobody waits for the answer any more, so the work stops too.
   def handle_info({:DOWN, monitor, :process, _, _}, state) do
-    case Enum.find(state.ports, &match?({_, %{status: :busy, monitor: ^monitor}}, &1)) do
-      {port, _} -> {:noreply, lost(state, port, nil)}
+    case Enum.find(state.ports, &match?({_, %{monitor: ^monitor}}, &1)) do
+      {port, %{status: :busy}} -> {:noreply, lost(state, port, nil)}
+      {port, idle} -> {:noreply, put_in(state.ports[port], %{idle | pid: nil, monitor: nil})}
       nil -> {:noreply, state}
     end
   end
@@ -208,20 +211,20 @@ defmodule Bloodier.Port.Worker do
           next(state)
 
         true ->
-          give(port, frame)
-
           busy = %{
             status: :busy,
             reply_to: reply_to,
             pid: pid,
-            monitor: Process.monitor(pid),
+            monitor: watch(idle, pid),
             asked?: false,
             deadline: deadline(state.timeout),
             timer: idle.timer || timer(state.timeout, port),
             left: if(idle.left == :infinity, do: :infinity, else: idle.left - 1)
           }
 
-          next(put_in(state.ports[port], busy))
+          state = next(put_in(state.ports[port], busy))
+          give(port, frame)
+          state
       end
     else
       nil -> state
@@ -277,7 +280,8 @@ defmodule Bloodier.Port.Worker do
 
           _ ->
             release(was)
-            next(idle(%{state | delay: @first_retry}, port, state.max_calls, nil))
+            was = %{left: state.max_calls, timer: nil, pid: nil, monitor: nil}
+            next(idle(%{state | delay: @first_retry}, port, was))
         end
 
       {kind, :starting} when kind in [1, 4] ->
@@ -296,10 +300,12 @@ defmodule Bloodier.Port.Worker do
         lost(state, port, {:ok, data, port})
 
       {kind, :busy} when kind != 5 ->
-        Process.demonitor(was.monitor, [:flush])
+        state = idle(state, port, was)
+        # To send is the last thing done, here and in `next/1`. The process it wakes then runs on
+        # this scheduler, and not on another that finds it waiting, which takes longer.
+        state = if was.left > 0, do: next(state), else: state
         send(was.reply_to, {was.reply_to, {:ok, data, port}})
-        state = idle(state, port, was.left, was.timer)
-        if was.left == 0, do: replace(state, port), else: next(state)
+        if was.left == 0, do: replace(state, port), else: state
 
       _ ->
         lost(state, port, {:exit, 96})
@@ -308,8 +314,10 @@ defmodule Bloodier.Port.Worker do
 
   defp heard(state, port, ""), do: lost(state, port, {:exit, 96})
 
-  defp idle(state, port, left, timer),
-    do: put_in(state.ports[port], %{status: :idle, left: left, timer: timer})
+  defp idle(state, port, was) do
+    kept = Map.take(was, [:left, :timer, :pid, :monitor])
+    put_in(state.ports[port], Map.put(kept, :status, :idle))
+  end
 
   defp give(port, frame),
     do: send(port, {self(), {:command, [<<IO.iodata_length(frame)::32>> | frame]}})
@@ -317,9 +325,19 @@ defmodule Bloodier.Port.Worker do
   # -- starting and ending processes ----------------------------------------
 
   defp release(%{timer: timer} = was) do
-    if was.status == :busy, do: Process.demonitor(was.monitor, [:flush])
+    unwatch(was)
     if timer, do: :erlang.cancel_timer(timer)
   end
+
+  defp watch(%{pid: pid, monitor: monitor}, pid), do: monitor
+
+  defp watch(idle, pid) do
+    unwatch(idle)
+    Process.monitor(pid)
+  end
+
+  defp unwatch(%{monitor: monitor}) when monitor != nil, do: Process.demonitor(monitor, [:flush])
+  defp unwatch(_), do: true
 
   # Drops a process and starts another. `reason` is the answer for its caller, if any.
   defp lost(state, port, reason) do

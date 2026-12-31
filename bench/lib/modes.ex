@@ -1,11 +1,20 @@
 # What each way to run Blood costs, by itself.
-for {name, opts} <- [{Bench.Modes.Nif, []}, {Bench.Modes.Port, [port: true]}] do
+for {name, opts} <- [
+      {Bench.Modes.Nif, [nifs: [xor: [schedule: {:dirty_cpu, above: 16_384}]]]},
+      {Bench.Modes.Port, [port: true]}
+    ] do
   defmodule name do
     use Bloodier, [otp_app: :bench, allow: [:threads]] ++ opts
 
     ~B"""
     pub fn add(a: i64, b: i64) -> i64 { a + b }
     pub fn size(data: [u8]) -> u64 { data.len() }
+    // Input of any size. Only a large one has to leave the normal scheduler.
+    pub fn xor(data: [u8]) -> u8 {
+        let t: u8 = 0
+        for b in data { t = t ^ b }
+        t
+    }
     pub fn each(n: i64, f: i64 -> i64) -> i64 {
         let t: i64 = 0
         for i in 0..n { t += f(i) }

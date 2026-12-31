@@ -132,13 +132,15 @@ pub fn upcase(mut text: [u8]) {
 - Count with `update_or_insert_str`, which clones a key only the first time:
 
 ```blood
-pub fn frequencies(words: Vec<str>) -> Map<str, u64> {
+pub fn frequencies(words: [view str]) -> Map<str, u64> {
     let out: Map<str, u64> = Map.new()
     for w in words { out.update_or_insert_str(w, { => 1 }, { mut n => n += 1 }) }
     out
 }
 ```
 
+- To join strings, take `[view str]`, make a `Vec.with_capacity<u8>` of the full size and add each with
+  `push_bytes`. `std.text.join` needs a `Vec<str>`, so each string is copied first.
 - Arithmetic traps on overflow. In a hot loop where wrapping is what you want, put
   `@overflow(wrap)` on the function. It took 40% off an integer loop. It also hides real overflows.
 
@@ -199,7 +201,7 @@ pub fn first_line(text: str, wanted: str -> bool) -> Option<str> {
 ```
 
 - The function runs in the process that made the call, so `self()` and the process dictionary work.
-- Each call back costs about 3 µs in a NIF and 9 µs in a port. Pass a list, not one item at a time.
+- Each call back costs about 3 µs in a NIF and 8 µs in a port. Pass a list, not one item at a time.
 - If the function raises, the Blood code stops there, and Elixir sees the exception it raised.
 - Do not set `schedule:` on such a function. It has a thread of its own.
 - A function cannot return a slice or a reference, and cannot be passed along with a value kept in Blood
@@ -210,7 +212,7 @@ pub fn first_line(text: str, wanted: str -> bool) -> Option<str> {
 - NIF, the default: small, frequent calls to code you trust. A stack overflow or a fault in C code ends
   the VM.
 - `port: true`: deep recursion, C code, untrusted input, or calls that need a time or memory limit. Add
-  the module to your supervisor's children. A call costs 10 to 13 µs, and its data is copied. No `refs:`.
+  the module to your supervisor's children. A call costs 8 to 12 µs, and its data is copied. No `refs:`.
   Limits: `timeout:` (60 s unless set), `queue_timeout:`, `max_queue:`, `max_memory:`, `max_reply:`, and
   `max_calls:` to replace a process regularly. `Bloodier.Port.status(module)` says how busy it is, and
   `Bloodier.Telemetry` lists the events it sends.
