@@ -37,6 +37,11 @@ or give Blood a machine of its own, as <mark>a node of your cluster</mark>.</p>
 <p class="soft" style="margin-top:28px"><b class="y">unofficial and experimental.</b> an independent project, not made or endorsed by the Blood or Elixir teams.<br>Blood is early pre-alpha. do not use this in production.</p>
 </div></header>
 
+<section><div class="in">
+<h2>Fast enough to bother<small>Time divided by Rustler's for the same function. The line is Rustler. Shorter is faster.</small></h2>
+<div class="main"><div id="bars"></div>
+<p style="margin-top:20px">Over all seventeen tests, nine are faster, three equal and five slower. The worst is a regex that takes five times as long. <a href="showcase.html#speed">See all of them</a>.</p></div></div></section>
+
 <section><div class="in full">
 <h2>Four ways to run it<small>A NIF and a port are the same module and the same calls. A program and a node stand on their own.</small></h2>
 <div class="main">
@@ -72,11 +77,6 @@ or give Blood a machine of its own, as <mark>a node of your cluster</mark>.</p>
 <dt>Precompiled binaries</dt><dd><code>mix bloodier.package</code> builds for macOS and Linux, so your users need no compiler.</dd>
 </dl>
 </div></div></section>
-
-<section><div class="in">
-<h2>Fast enough to bother<small>Time divided by Rustler's for the same function. The line is Rustler. Shorter is faster.</small></h2>
-<div class="main"><div id="bars"></div>
-<p style="margin-top:20px">Over all seventeen tests, nine are faster, three equal and five slower. The worst is a regex that takes five times as long. <a href="showcase.html#speed">See all of them</a>.</p></div></div></section>
 
 <section id="start"><div class="in">
 <h2>Get started</h2>
