@@ -11,12 +11,15 @@ defmodule Bloodier.Port.Worker do
   # Frames start with their size in 4 bytes. They are put together here and not by
   # `packet: 4`, which makes room for as much as a process says it will send.
   #
-  # Each port is one of:
+  # For each port the state has a map with its `status`:
   #
-  #   * `{:starting, timer}`
-  #   * `{:idle, left}`, where `left` is how many more calls it may run
-  #   * `{:busy, reply_to, pid, monitor, timer, left, asked?}`, where `asked?` says that it
-  #     waits for a function of the caller
+  #   * `:starting`
+  #   * `:idle`
+  #   * `:busy`, for the caller `pid`, which `monitor` watches and `reply_to` reaches, until
+  #     `deadline`. `asked?` says that it waits for a function of the caller.
+  #
+  # `left` is how many more calls it may run. `timer` outlives a call, since most end long before
+  # it goes off, and one for each would cost more than the rest of the work here.
   use GenServer
 
   require Logger
@@ -48,9 +51,9 @@ defmodule Bloodier.Port.Worker do
 
   @impl true
   def handle_call(:status, _, state) do
-    busy = Enum.count(state.ports, &match?({_, {:busy, _, _, _, _, _, _}}, &1))
-    starting = Enum.count(state.ports, &match?({_, {:starting, _}}, &1))
-    {:reply, %{size: state.size, busy: busy, starting: starting, queued: state.queued}, state}
+    count = fn status -> Enum.count(state.ports, fn {_, p} -> p.status == status end) end
+    now = %{busy: count.(:busy), starting: count.(:starting)}
+    {:reply, Map.merge(now, %{size: state.size, queued: state.queued}), state}
   end
 
   @impl true
@@ -75,9 +78,9 @@ defmodule Bloodier.Port.Worker do
 
   def handle_info({:answer, port, frame}, state) do
     case state.ports do
-      %{^port => {:busy, _, _, _, _, _, true} = busy} ->
+      %{^port => %{status: :busy, asked?: true}} ->
         give(port, frame)
-        {:noreply, put_in(state.ports[port], put_elem(busy, 6, false))}
+        {:noreply, put_in(state.ports[port].asked?, false)}
 
       _ ->
         {:noreply, state}
@@ -96,8 +99,8 @@ defmodule Bloodier.Port.Worker do
   def handle_info({port, {:exit_status, status}}, state) when is_port(port) do
     reason =
       case {state.ports[port], status} do
-        {{:starting, _}, 97} -> {:start, "it used more than `max_memory:`"}
-        {{:starting, _}, _} -> {:start, "it ended with status #{status}"}
+        {%{status: :starting}, 97} -> {:start, "it used more than `max_memory:`"}
+        {%{status: :starting}, _} -> {:start, "it ended with status #{status}"}
         {_, 97} -> :memory
         _ -> {:exit, status}
       end
@@ -113,12 +116,19 @@ defmodule Bloodier.Port.Worker do
 
   def handle_info({:timeout, timer, port}, state) do
     case state.ports[port] do
-      {:starting, ^timer} ->
+      %{timer: ^timer, status: :starting} ->
         why = "it was not ready in #{state.start_timeout} ms, see `start_timeout:`"
         {:noreply, lost(state, port, {:start, why})}
 
-      {:busy, _, _, _, ^timer, _, _} ->
-        {:noreply, lost(state, port, :timeout)}
+      %{timer: ^timer, status: :idle} ->
+        {:noreply, put_in(state.ports[port].timer, nil)}
+
+      # It was set for this call or an earlier one.
+      %{timer: ^timer, status: :busy, deadline: deadline} ->
+        case deadline - now() do
+          left when left > 0 -> {:noreply, put_in(state.ports[port].timer, timer(left, port))}
+          _ -> {:noreply, lost(state, port, :timeout)}
+        end
 
       _ ->
         {:noreply, state}
@@ -127,7 +137,7 @@ defmodule Bloodier.Port.Worker do
 
   # Nobody waits for the answer any more, so the work stops too.
   def handle_info({:DOWN, monitor, :process, _, _}, state) do
-    case Enum.find(state.ports, &match?({_, {:busy, _, _, ^monitor, _, _, _}}, &1)) do
+    case Enum.find(state.ports, &match?({_, %{status: :busy, monitor: ^monitor}}, &1)) do
       {port, _} -> {:noreply, lost(state, port, nil)}
       nil -> {:noreply, state}
     end
@@ -146,7 +156,7 @@ defmodule Bloodier.Port.Worker do
         # That attempt failed at once, so nothing is left that could answer.
         state.ports == %{} -> state.broken
         # The caller is in a function that Blood called, and holds every process there is.
-        Enum.all?(state.ports, &match?({_, {:busy, _, ^pid, _, _, _, _}}, &1)) -> :nested
+        Enum.all?(state.ports, &match?({_, %{status: :busy, pid: ^pid}}, &1)) -> :nested
         state.queued >= state.max_queue -> :overloaded
         true -> nil
       end
@@ -185,7 +195,7 @@ defmodule Bloodier.Port.Worker do
   defp next(%{queued: 0} = state), do: state
 
   defp next(state) do
-    with {port, {:idle, left}} <- Enum.find(state.ports, &match?({_, {:idle, _}}, &1)) do
+    with {port, idle} <- Enum.find(state.ports, &match?({_, %{status: :idle}}, &1)) do
       {{:value, {reply_to, pid, library, frame, _}}, queue} = :queue.out(state.queue)
       state = %{state | queue: queue, queued: state.queued - 1}
 
@@ -199,9 +209,18 @@ defmodule Bloodier.Port.Worker do
 
         true ->
           give(port, frame)
-          left = if left == :infinity, do: left, else: left - 1
-          timer = timer(state.timeout, port)
-          busy = {:busy, reply_to, pid, Process.monitor(pid), timer, left, false}
+
+          busy = %{
+            status: :busy,
+            reply_to: reply_to,
+            pid: pid,
+            monitor: Process.monitor(pid),
+            asked?: false,
+            deadline: deadline(state.timeout),
+            timer: idle.timer || timer(state.timeout, port),
+            left: if(idle.left == :infinity, do: :infinity, else: idle.left - 1)
+          }
+
           next(put_in(state.ports[port], busy))
       end
     else
@@ -243,42 +262,44 @@ defmodule Bloodier.Port.Worker do
 
   # One whole frame, from a process that is still in use.
   defp heard(state, port, <<kind, rest::binary>> = data) do
-    case {kind, state.ports[port]} do
+    was = state.ports[port]
+
+    case {kind, was.status} do
       # With `state:`, a process first makes its own. Until then it is still starting.
-      {2, {:starting, _}} when state.start != nil ->
+      {2, :starting} when state.start != nil ->
         give(port, state.start)
         state
 
-      {ready, {:starting, _} = starting} when ready in [0, 2] ->
+      {ready, :starting} when ready in [0, 2] ->
         case ready == 0 && started(data, state) do
           {:error, why} ->
             lost(state, port, {:start, why})
 
           _ ->
-            release(starting)
-            next(put_in(%{state | delay: @first_retry}.ports[port], {:idle, state.max_calls}))
+            release(was)
+            next(idle(%{state | delay: @first_retry}, port, state.max_calls, nil))
         end
 
-      {kind, {:starting, _}} when kind in [1, 4] ->
+      {kind, :starting} when kind in [1, 4] ->
         lost(state, port, {:start, started(data, state) |> elem(1)})
 
-      {3, {:starting, _}} ->
+      {3, :starting} ->
         lost(state, port, {:start, rest})
 
       # One question at a time, or a process could fill the caller's mailbox.
-      {5, {:busy, reply_to, _, _, _, _, false} = busy} ->
-        send(reply_to, {reply_to, {:callback, port, rest}})
-        put_in(state.ports[port], put_elem(busy, 6, true))
+      {5, :busy} when not was.asked? ->
+        send(was.reply_to, {was.reply_to, {:callback, port, rest}})
+        put_in(state.ports[port].asked?, true)
 
       # After a trap the process has lost memory and maybe locks, so it is replaced.
-      {4, {:busy, _, _, _, _, _, _}} ->
+      {4, :busy} ->
         lost(state, port, {:ok, data, port})
 
-      {kind, {:busy, reply_to, _, _, _, left, _} = busy} when kind != 5 ->
-        release(busy)
-        send(reply_to, {reply_to, {:ok, data, port}})
-        state = put_in(state.ports[port], {:idle, left})
-        if left == 0, do: replace(state, port), else: next(state)
+      {kind, :busy} when kind != 5 ->
+        Process.demonitor(was.monitor, [:flush])
+        send(was.reply_to, {was.reply_to, {:ok, data, port}})
+        state = idle(state, port, was.left, was.timer)
+        if was.left == 0, do: replace(state, port), else: next(state)
 
       _ ->
         lost(state, port, {:exit, 96})
@@ -287,18 +308,18 @@ defmodule Bloodier.Port.Worker do
 
   defp heard(state, port, ""), do: lost(state, port, {:exit, 96})
 
+  defp idle(state, port, left, timer),
+    do: put_in(state.ports[port], %{status: :idle, left: left, timer: timer})
+
   defp give(port, frame),
     do: send(port, {self(), {:command, [<<IO.iodata_length(frame)::32>> | frame]}})
 
   # -- starting and ending processes ----------------------------------------
 
-  defp release({:busy, _, _, monitor, timer, _, _}) do
-    Process.demonitor(monitor, [:flush])
+  defp release(%{timer: timer} = was) do
+    if was.status == :busy, do: Process.demonitor(was.monitor, [:flush])
     if timer, do: :erlang.cancel_timer(timer)
   end
-
-  defp release({:starting, timer}), do: timer && :erlang.cancel_timer(timer)
-  defp release({:idle, _}), do: :ok
 
   # Drops a process and starts another. `reason` is the answer for its caller, if any.
   defp lost(state, port, reason) do
@@ -310,14 +331,12 @@ defmodule Bloodier.Port.Worker do
         report(state, reason)
         answer = if match?({:ok, _, _}, reason), do: reason, else: {:error, reason}
 
-        with {:busy, reply_to, _, _, _, _, _} when reason != nil <- was,
-             do: send(reply_to, {reply_to, answer})
+        if was.status == :busy and reason != nil, do: send(was.reply_to, {was.reply_to, answer})
 
-        case was do
-          # Trying at once would fail in the same way, again and again.
-          {:starting, _} -> state |> drop(port) |> broken(reason)
-          _ -> replace(state, port)
-        end
+        # Trying at once would fail in the same way, again and again.
+        if was.status == :starting,
+          do: state |> drop(port) |> broken(reason),
+          else: replace(state, port)
     end
   end
 
@@ -384,7 +403,7 @@ defmodule Bloodier.Port.Worker do
         env: if(state.env?, do: [], else: Bloodier.Port.empty_env())
       ])
 
-    put_in(state.ports[port], {:starting, timer(state.start_timeout, port)})
+    put_in(state.ports[port], %{status: :starting, timer: timer(state.start_timeout, port)})
   rescue
     e in ErlangError ->
       reason = {:start, "#{state.path}: #{inspect(e.original)}"}
@@ -401,8 +420,8 @@ defmodule Bloodier.Port.Worker do
     else
       {:ok,
        Enum.reduce(state.ports, fresh, fn
-         {port, {:busy, _, _, _, _, _, _} = busy}, state ->
-           put_in(state.ports[port], put_elem(busy, 5, 0))
+         {port, %{status: :busy}}, state ->
+           put_in(state.ports[port].left, 0)
 
          {port, _}, state ->
            state |> drop(port) |> open()

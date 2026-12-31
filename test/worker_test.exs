@@ -28,6 +28,25 @@ defmodule Bloodier.WorkerTest do
     answer
   end
 
+  test "each call has all of its time, whatever earlier ones used", %{tmp_dir: dir} do
+    # Answers at once, then after 0.4 s, and then never.
+    script = """
+    #{@ready}
+    for wait in 0 0.4 30; do
+      head -c 7 <&3 >/dev/null; sleep $wait; printf '\\000\\000\\000\\003\\000\\203\\152' >&4
+    done
+    """
+
+    server = worker(dir, script, timeout: 600)
+    assert {:ok, <<0, 131, 106>>, _} = call(server)
+    Process.sleep(400)
+    # The timer of the first call goes off in the middle of this one.
+    assert {:ok, <<0, 131, 106>>, _} = call(server)
+    {us, answer} = :timer.tc(fn -> call(server) end)
+    assert answer == {:error, :timeout}
+    assert us in 590_000..3_000_000
+  end
+
   test "a program that cannot start says why", %{tmp_dir: dir} do
     for {script, opts, why} <- [
           {"exit 97", [], ~r/more than `max_memory:`/},

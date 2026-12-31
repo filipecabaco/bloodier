@@ -102,7 +102,10 @@ defmodule Bloodier do
     * `:max_steps` - a step budget for every call. A call that exceeds it raises
       `Bloodier.TrapError` with reason `:step_budget_exceeded`.
     * `:nifs` - options per function: `[spin: [max_steps: 10_000, schedule: :dirty_cpu]]`.
-      Functions that do I/O run on dirty I/O schedulers unless told otherwise.
+      Functions that do I/O run on dirty I/O schedulers unless told otherwise. A dirty scheduler
+      costs a small call more than its work, so if only large arguments are slow, write
+      `schedule: {:dirty_cpu, above: 16_384}`. Calls then go there when a binary has more bytes
+      than that, or a list or map more items.
     * `:structs` - `[Point: MyApp.Point]` returns that struct instead of a plain map.
     * `:refs` - `["regex.Matcher", :Table]` keeps values of these types in Blood. Elixir gets a
       reference to pass back. See "References" above.

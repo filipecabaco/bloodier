@@ -62,7 +62,7 @@ allow it [not_allowed]
 <tr><td>NIF, the default</td><td>about 0.03 µs</td><td>a trap raises; a stack overflow or a fault in C ends the VM</td><td>small, frequent calls to code you trust</td></tr>
 <tr><td><code>port: true</code></td><td>10 to 13 µs</td><td><b class="y">the caller gets an error</b></td><td>long-running work, C code, input you do not trust</td></tr>
 <tr><td><code>Bloodier.Program</code></td><td>starting a program</td><td><b class="y">you get its exit status</b></td><td>streams of any size, tools you already have</td></tr>
-<tr><td>A node, with <code>erl_dist</code></td><td>about 60 µs, same machine</td><td><b class="y">callers exit with <code>:noconnection</code></b></td><td>a service in Blood on a machine without Erlang</td></tr>
+<tr><td>A node, with <code>erl_dist</code></td><td>about 40 µs, same machine</td><td><b class="y">callers exit with <code>:noconnection</code></b></td><td>a service in Blood on a machine without Erlang</td></tr>
 </table></div>
 <div class="two" style="margin-top:28px">
 <div class="box"><pre>defmodule MyApp.Parser do
@@ -390,9 +390,9 @@ iex&gt; Index.total(docs, "be")
 <div><h3>Blood between Erlang and Blood</h3><p>The code that reads and builds terms, the program behind a port and the cluster protocol are written in Blood. C is left in two places: the launcher and the code that switches on the sandbox.</p></div>
 <div><h3>Edit in place with <code>mut</code></h3><p>A <code>mut data: [u8]</code> parameter hands Blood a fresh binary to edit, and Elixir gets it back. That is one copy in total, and the original stays as it was.</p></div>
 <div><h3>Read a list of strings without copying each</h3><p>Take <code>[view str]</code> and Blood gets views of one checked copy. In a test with 2,000 long strings, that took 30 µs, against 80 µs for <code>[str]</code>.</p></div>
-<div><h3>Loops on every core</h3><p><code>allow: [:threads]</code> turns on Blood's parallel loops. A test over a million numbers ran 9 to 11 times as fast on 18 cores.</p></div>
+<div><h3>Loops on every core</h3><p><code>allow: [:threads]</code> turns on Blood's parallel loops. A test over a million numbers ran 9 times as fast on 18 cores.</p></div>
 <div><h3>Blood tests run in ExUnit</h3><p>Write <code>test "..."</code> blocks beside the native code. <code>use Bloodier.Test, module: MyApp.Stats</code> turns each into an ExUnit test.</p></div>
-<div><h3>Schedulers are looked after</h3><p>A function that uses files, network, processes or standard I/O runs on a dirty I/O scheduler unless you say otherwise. In dev and test, a function that holds a normal one too long is reported, with the fix.</p></div>
+<div><h3>Schedulers are looked after</h3><p>A function that uses files, network, processes or standard I/O runs on a dirty I/O scheduler unless you say otherwise. In dev and test, a function that holds a normal one too long is reported, with the fix. With <code>{:dirty_cpu, above: 16_384}</code> only calls with a large argument move to a dirty one.</p></div>
 <div><h3>Binaries locked to their source</h3><p>The manifest stores a hash of the Blood code. If the code changes, the old binary is never loaded; Bloodier warns and rebuilds.</p></div>
 <div><h3>One binary for many OTP releases</h3><p>Libraries declare NIF version 2.15, so you do not build one per release. The same Linux arm64 file ran on OTP 26 and 29.</p></div>
 <div><h3>A struct crosses in one step</h3><p>Each struct, tuple and enum gets a Blood function of its own that moves all its fields at once. Returning 10,000 structs of two integers took about 0.55 ms.</p></div>
@@ -475,7 +475,7 @@ end</pre></div>
 <section id="speed"><div class="in">
 <h2>Against Rustler: faster in nine of seventeen tests</h2>
 <div class="main">
-<p>The same functions, each written for speed, median of 15 rounds. Each number is Bloodier's time divided by Rustler's, and the line marks Rustler. Shorter is faster.</p>
+<p>The same functions, each written for speed, median of 15 rounds, averaged over two runs. Each number is Bloodier's time divided by Rustler's, and the line marks Rustler. Shorter is faster.</p>
 <div id="bars"></div>
 <p class="soft" style="margin-top:16px">Apple Silicon Mac, OTP 29, Blood 0.0.28, Rustler crate 0.37.4, generic CPU target, integer overflow checks on in both. Run it yourself from <code>bench/</code>.</p>
 <p>Where it loses: the last search is slow inside Blood's regex engine, which struggles when a pattern opens with a digit range. Put a space in front of that pattern and Blood takes about half of Rust's time. Upcasing copies the binary and then edits it, where Rust does both in one pass. The sum has to add floats in order in both languages, and the two loops differ by less than a nanosecond a step.</p>
@@ -519,7 +519,7 @@ end</pre></div>
 <script>
 {
 const $=i=>document.getElementById(i);
-$('bars').innerHTML=[['Count 20,000 words',0.68],['Regex ERROR|WARN, 4.5 MB log',0.59],['Add two integers',0.72],['Compile a regex, match one line',0.73],['Regex ERROR',0.72],['Scale 10,000 maps',0.88],['Split text into 20,000 strings',0.89],['Kept regex, match one line',0.91],['Look up a word in a kept table',1.00],['Regex for email addresses',0.90],['Xor a 1 MB binary',1.00],['Join 20,000 strings',1.09],['Add to a kept counter',1.01],['Compute (Collatz to 100,000)',1.15],['Sum a list of 100,000 floats',1.07],['Upcase a 1 MB binary',1.27],['Regex [5-9][0-9][0-9]ms',5.26]].sort((a,b)=>a[1]-b[1]).map(([n,x])=>`<div class="row"><span>${n}</span><b>${x.toFixed(2)}×</b><div class="track"><div style="width:${x*18}%"></div></div></div>`).join('');
+$('bars').innerHTML=[['Count 20,000 words',0.70],['Regex ERROR|WARN, 4.5 MB log',0.62],['Add two integers',0.72],['Compile a regex, match one line',0.73],['Regex ERROR',0.86],['Scale 10,000 maps',0.88],['Split text into 20,000 strings',0.89],['Kept regex, match one line',0.94],['Look up a word in a kept table',0.99],['Regex for email addresses',0.93],['Xor a 1 MB binary',1.00],['Join 20,000 strings',1.14],['Add to a kept counter',1.10],['Compute (Collatz to 100,000)',1.14],['Sum a list of 100,000 floats',1.05],['Upcase a 1 MB binary',1.33],['Regex [5-9][0-9][0-9]ms',5.30]].sort((a,b)=>a[1]-b[1]).map(([n,x])=>`<div class="row"><span>${n}</span><b>${x.toFixed(2)}×</b><div class="track"><div style="width:${x*18}%"></div></div></div>`).join('');
 }
 </script>
 </body>

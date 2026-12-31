@@ -48,18 +48,51 @@ priv fn write(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { DistErro
     try { std.sys.Net.send(fd, bytes)? } catch { e => fail io(e) }
 }
 
-/// Waits for the next frame, and returns what is in it without its size. `buf` is only there to be reused.
-priv fn next_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Net } fails { DistError } {
-    buf.clear()
-    read_to(fd, mut buf, 4)?
-    let n = try { number_at(buf.view_of(), 0, 4)? } catch { BadTerm { .. } => 0 }
-    if n > MAX_FRAME { fail .Protocol("a frame of $n bytes") }
-    buf.clear()
-    read_to(fd, mut buf, n)?
-    let out = buf.view_of().to_vec()
+/// What came from a connection. All before `at` has been handled.
+struct Inbound { buf: std.bytes.Bytes, at: u64 }
+/// How much to read at once, so that many small frames take one call of the system.
+const PIECE: u64 = 65536
+
+fn Inbound.new() -> Inbound { Inbound { buf: std.bytes.Bytes.new(), at: 0 } }
+/// Waits until there are `n` bytes to handle.
+priv fn Inbound.fill(mut i: Inbound, fd: std.os.Fd, n: u64) needs { std.sys.Net } fails { DistError } {
+    if i.buf.len() - i.at >= n { return }
+    i.buf.consume(i.at)
+    i.at = 0
+    while i.buf.len() < n {
+        let got = try { std.sys.Net.recv_upto(fd, mut i.buf, std.num.max(n - i.buf.len(), PIECE))? } catch { e => fail io(e) }
+        if got == 0 { fail .Closed }
+    }
+}
+/// Waits for the next frame, and answers where it starts and ends in `buf`, without its size. It is
+/// there until the next one is asked for.
+fn Inbound.next(mut i: Inbound, fd: std.os.Fd) -> (u64, u64) needs { std.sys.Net } fails { DistError } {
     // One large message must not keep its memory for good.
-    if n > 1_000_000 { buf = std.bytes.Bytes.new() }
-    out
+    if i.at > 1_000_000 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(i.buf.view_range(i.at, i.buf.len()))
+        i = Inbound { buf: move rest, at: 0 }
+    }
+    i.fill(fd, 4)?
+    let n = try { number_at(i.buf.view_of(), i.at, 4)? } catch { BadTerm { .. } => 0 }
+    if n > MAX_FRAME { fail .Protocol("a frame of $n bytes") }
+    i.at += 4
+    i.fill(fd, n)?
+    i.at += n
+    (i.at - n, i.at)
+}
+
+/// Sends frames in their order, small ones together.
+fn write_all(fd: std.os.Fd, frames: Vec<Vec<u8>>) needs { std.sys.Net } fails { DistError } {
+    let batch = std.bytes.Bytes.new()
+    for f in frames {
+        if batch.len() > 0 && batch.len() + f.len() > PIECE {
+            write(fd, batch.view_of())?
+            batch.clear()
+        }
+        if frames.len() == 1 || f.len() > PIECE { write(fd, f)? } else { batch.push_bytes(f) }
+    }
+    if batch.len() > 0 { write(fd, batch.view_of())? }
 }
 
 // -- the handshake -----------------------------------------------------------

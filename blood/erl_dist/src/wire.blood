@@ -142,24 +142,30 @@ pub const TICK: [u8; 4] = [0, 0, 0, 0]
 
 /// A control message, and what it carries.
 pub fn frame(control: Term, payload: Option<Term>) -> Vec<u8> {
+    frame_with(control, { mut out => if payload is .Some(t) { encode_into(mut out, t) } })
+}
+fn frame_with(control: Term, payload: |mut std.bytes.Bytes| -> ()) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_u32_be(0)
     out.push_byte(112)
     encode_into(mut out, control)
-    if payload is .Some(t) { encode_into(mut out, t) }
+    payload(mut out)
     out.put_u32_be(0, (out.len() - 4).to_u32())
     std.bytes.Bytes.into_vec(move out)
 }
 fn no_one() -> Term { .Atom("") }
 /// The frame with a message: to a process, to a name, or to an alias.
-pub fn message_to(me: Local, to: Term, message: Term) -> Vec<u8> {
+pub fn message_to(me: Local, to: Term, message: Term) -> Vec<u8> { frame_with(message_control(me, to), { mut out => encode_into(mut out, message) }) }
+/// The same with `{tag, answer}`, which can be large and is not copied for this.
+fn answer_to(me: Local, to: Term, tag: Term, answer: Term) -> Vec<u8> { frame_with(message_control(me, to), { mut out => encode_pair(mut out, tag, answer) }) }
+fn message_control(me: Local, to: Term) -> Term {
     let nobody = Pid { node: me.name.clone(), id: 0, serial: 0, creation: me.creation }
     let control: Vec<Term> = match to {
         .Atom(_) => [.Int(6), .Pid(move nobody), no_one(), to.clone()]
         .Ref(_) => [.Int(33), .Pid(move nobody), to.clone()]
         _ => [.Int(2), no_one(), to.clone()]
     }
-    frame(.Tuple(move control), .Some(message.clone()))
+    .Tuple(move control)
 }
 
 /// What another node wants from this one.

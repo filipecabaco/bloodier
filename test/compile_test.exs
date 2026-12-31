@@ -254,6 +254,69 @@ defmodule Bloodier.CompileTest do
     assert Enum.all?(module.__bloodier__().functions, &(&1.schedule == :dirty_cpu))
   end
 
+  test "with `above:` only calls with a large argument go to a dirty scheduler" do
+    above = "[schedule: {:dirty_cpu, above: 1_000}]"
+
+    module =
+      compile(
+        "Above",
+        "nifs: [bytes: #{above}, items: #{above}, keys: #{above}, up: #{above}]",
+        """
+        pub fn bytes(n: u64, b: [u8]) -> u64 { n + b.len() }
+        pub fn items(xs: Vec<str>) -> u64 { xs.len() }
+        pub fn keys(m: Map<u64, u64>) -> u64 { m.len() }
+        pub fn up(k: u8, mut b: [u8]) { for i in 0..b.len() { b[i] = b[i] + k } }
+        """
+      )
+
+    text = &String.duplicate("a", &1)
+
+    for {name, small, large} <- [
+          {:bytes, [1, text.(999)], [1, text.(1_001)]},
+          {:items, [List.duplicate("a", 1_000)], [List.duplicate("a", 1_001)]},
+          {:keys, [Map.new(1..1_000, &{&1, 1})], [Map.new(1..1_001, &{&1, 1})]},
+          {:up, [1, text.(1_000)], [1, text.(1_001)]}
+        ] do
+      assert {_, false} = scheduled(module, name, small)
+      assert {_, true} = scheduled(module, name, large)
+    end
+
+    assert {1_002, true} = scheduled(module, :bytes, [1, text.(1_001)])
+    assert module.up(1, text.(2_000)) == String.duplicate("b", 2_000)
+    # Errors are the same after the way to another scheduler.
+    assert %{reason: :integer_overflow} =
+             assert_raise(Bloodier.TrapError, fn -> module.up(200, text.(2_000)) end)
+
+    error = assert_raise Bloodier.ArgumentError, fn -> module.items(List.duplicate(1, 2_000)) end
+    assert error.index == 1
+    assert_raise Bloodier.ArgumentError, fn -> module.items([1 | 2]) end
+  end
+
+  # What a call returns, and whether it ran on a dirty scheduler.
+  defp scheduled(module, name, args) do
+    task =
+      Task.async(fn ->
+        receive do: (:go -> apply(module, name, args))
+      end)
+
+    :erlang.trace(task.pid, true, [:running_procs, :scheduler_id])
+    send(task.pid, :go)
+    result = Task.await(task)
+    ref = :erlang.trace_delivered(task.pid)
+    assert_receive {:trace_delivered, _, ^ref}
+    {result, dirty?(task.pid, module, name)}
+  end
+
+  # A trace gives every dirty scheduler the number 0. The VM may also collect garbage on one.
+  defp dirty?(pid, module, name) do
+    receive do
+      {:trace, ^pid, :in, {^module, ^name, _}, 0} -> true
+      {:trace, ^pid, _, _, _} -> dirty?(pid, module, name)
+    after
+      0 -> false
+    end
+  end
+
   test "function types, closures and slices as Blood writes them now" do
     module =
       compile("Arrows", """

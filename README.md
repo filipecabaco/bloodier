@@ -44,7 +44,7 @@ The [website](https://filipecabaco.github.io/bloodier) has a tour and a comparis
 3. Add the dependency:
 
    ```elixir
-   {:bloodier, "~> 0.0.1"}
+   {:bloodier, "~> 0.0.2"}
    ```
 
    For what is not released yet, use `{:bloodier, github: "filipecabaco/bloodier"}`.
@@ -96,7 +96,7 @@ It needs Elixir 1.18 and OTP 26 or newer, on macOS 15 with Apple silicon, or on 
 | NIF | nothing, it is the default | about 0.03 µs | a trap raises; a stack overflow or a fault in C ends the VM |
 | Port | `port: true` | 10 to 13 µs | the caller gets a `Bloodier.PortError` |
 | Program | `use Bloodier.Program` | starting a program | you get its exit status |
-| Node | the `erl_dist` package to a Blood program | about 60 µs on one machine | callers exit with `:noconnection`, as with any node |
+| Node | the `erl_dist` package to a Blood program | about 40 µs on one machine | callers exit with `:noconnection`, as with any node |
 
 **A port** runs the same module, with the same functions, in separate system processes. A call may take a minute
 unless `timeout:` says otherwise, memory can have a limit, and the operating system blocks what `allow:` does
@@ -181,14 +181,14 @@ overflow checks on in both). Below 1 means Bloodier was faster:
 
 | | |
 |---|---|
-| Faster, 0.59 to 0.91 | adding two integers, scaling 10,000 maps, splitting text, counting words, four regex tests, a kept regex |
-| Equal, within 3% | xor over a 1 MB binary, a kept table, a kept counter |
-| Slower | summing 100,000 floats (1.07), joining strings (1.09), an integer loop (1.15), upcasing a 1 MB binary (1.27) |
+| Faster, 0.62 to 0.94 | adding two integers, scaling 10,000 maps, splitting text, counting words, four regex tests, a kept regex |
+| Equal, within 3% | xor over a 1 MB binary, a kept table |
+| Slower | summing 100,000 floats (1.05), a kept counter (1.10), joining strings (1.14), an integer loop (1.14), upcasing a 1 MB binary (1.33) |
 | Much slower | one regex, `[5-9][0-9][0-9]ms` (5.3), where Blood's regex engine is the cause |
 
 A kept table that 18 processes read at once took 0.7 of Rustler's time per read: reads scale with the processes.
-Parallel loops ran 9 to 11 times as fast on 18 cores. Calling an Elixir function from a NIF takes about 3 µs,
-and starting a call that can do so about 5 µs (`bench/modes.exs`).
+Parallel loops ran 9 times as fast on 18 cores. Calling an Elixir function from a NIF takes about 3 µs,
+and starting a call that can do so about 6 µs (`bench/modes.exs`).
 
 After an edit, `mix compile` took 1.0 s, against 0.9 s for the Rust crate. Blood's compiler needs 0.27 s of
 it, Mix 0.4 s, and macOS 0.2 s to check any new library.
@@ -235,6 +235,7 @@ The `static` format for Linux also needs `llvm-objcopy` (`brew install llvm`).
 - A NIF that can call itself and has no `max_steps:` gets a warning. [Limits](guides/limits.md) has the measurements
   behind that.
 - Functions run on a normal scheduler unless they do I/O. Give long ones `nifs: [name: [schedule: :dirty_cpu]]`.
+  If they are long only for large arguments, `{:dirty_cpu, above: 16_384}` keeps the small calls fast.
 
 ## What is written in Blood
 

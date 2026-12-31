@@ -90,12 +90,13 @@ defmodule Bloodier.Compiler do
     blood!(config, ["build", entry, "--release", "-o", Path.expand(out)], env)
   end
 
-  @launcher_code ["port/launcher.c", "port/bly_sandbox.h"]
-                 |> Enum.map(&Path.join(@support, &1))
-                 |> Enum.map(fn path ->
-                   @external_resource path
-                   File.read!(path)
-                 end)
+  @port_code Map.new(~w(launcher.c sandbox.c bly_sandbox.h), fn name ->
+               path = Path.join([@support, "port", name])
+               @external_resource path
+               {name, File.read!(path)}
+             end)
+  @launcher_code Map.take(@port_code, ~w(launcher.c bly_sandbox.h))
+  @sandbox_code Map.take(@port_code, ~w(sandbox.c bly_sandbox.h))
 
   @doc """
   The name of the launcher in `dir`, built if it is not there. It starts the programs of
@@ -341,10 +342,16 @@ defmodule Bloodier.Compiler do
   # What a program behind a port may do is limited by the system, in C.
   defp limits(config, target, :port, dir, cc) do
     source = Path.join(@support, "port/sandbox.c")
-    object = Path.join(dir, "sandbox.o")
     run = "-DBLY_MAIN=#{config.prefix}_main"
     oldest = if target =~ "macos", do: ["-mmacosx-version-min=15.0"], else: []
-    cmd!(cc, @hardened ++ strict() ++ oldest ++ [run, "-c", source, "-o", object])
+    args = @hardened ++ strict() ++ oldest ++ [run, "-c", source]
+
+    # It is the same for every build of a module, so an edit need not wait for it.
+    object = Path.join(dir, "sandbox-#{Config.key({@sandbox_code, cc, args})}.o")
+
+    if not File.exists?(object),
+      do: Artifacts.put(object, &cmd!(cc, args ++ ["-o", &1]))
+
     [object]
   end
 

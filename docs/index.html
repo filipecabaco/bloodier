@@ -40,7 +40,7 @@ or give Blood a machine of its own, as <mark>a node of your cluster</mark>.</p>
 <section><div class="in">
 <h2>Fast enough to bother<small>Time divided by Rustler's for the same function. The line is Rustler. Shorter is faster.</small></h2>
 <div class="main"><div id="bars"></div>
-<p style="margin-top:20px">Over all seventeen tests, nine are faster, three equal and five slower. The worst is a regex that takes five times as long. <a href="showcase.html#speed">See all of them</a>.</p></div></div></section>
+<p style="margin-top:20px">Over all seventeen tests, nine are faster, two equal and six slower. The worst is a regex that takes five times as long. <a href="showcase.html#speed">See all of them</a>.</p></div></div></section>
 
 <section><div class="in full">
 <h2>Four ways to run it<small>A NIF and a port are the same module and the same calls. A program and a node stand on their own.</small></h2>
@@ -85,7 +85,7 @@ or give Blood a machine of its own, as <mark>a node of your cluster</mark>.</p>
 <pre class="code">curl -fsSL https://blood-lang.org/install.sh | sh
 blood toolchain install 0.0.28</pre></li>
 <li>Add Bloodier to <code>mix.exs</code>.
-<pre class="code">{:bloodier, "~> 0.0.1"}</pre></li>
+<pre class="code">{:bloodier, "~> 0.0.2"}</pre></li>
 <li>Paste the module from the top of this page, then try it.
 <pre class="code">iex -S mix</pre></li>
 </ol>
@@ -163,14 +163,14 @@ const modes=[
 ['Program','a whole program','defmodule MyApp.Sort do\n  use [[Bloodier.Program]],\n    otp_app: :my_app,\n    path: "/usr/bin/sort"\nend',
  'iex> Sort.run(["-n"], input: ["10\\n", "9\\n"])\n[[{"9\\n10\\n", 0}]]',
  'Blood code with a main, or a tool you already have. Input and output stream at the pace of the slower side, and nothing outlives the caller.'],
-['Node','about 60 µs','// words/src/main.blood\nnamespace words\n\nfn count(text: str) -> erl_dist.Term {\n    let seen: Map<str, i64> = Map.new()\n    for w in text.split(" ") {\n        seen.update_or_insert_str(w,\n            { => 1 }, { mut n => n += 1 })\n    }\n    let pairs: Vec<(erl_dist.Term, erl_dist.Term)> = []\n    for w in seen.keys_view() {\n        pairs.push((erl_dist.text(w),\n            .Int(seen.lookup(w) ?? 0)))\n    }\n    .Map(move pairs)\n}\n\n// the process :words of this node\nfn serve(node: erl_dist.Node)\n    fails { erl_dist.DistError, erl_dist.Stopped } {\n    let inbox = [[node.register("words")?]]\n    defer node.unregister(move inbox,\n        erl_dist.atom("normal"))\n    while true {\n        match inbox.receive()? {\n            [[.Call { from, request } => node.reply(from,\n                count(request.as_text() ?? ""))]]\n            _ => {}\n        }\n    }\n}\n\npub fn main() -> u8\n    fails { erl_dist.DistError, erl_dist.Stopped } {\n    provide { std.sys.Host, std.tasks.PoolTasks } {\n        let node = try {\n            erl_dist.Node.start(erl_dist.Settings {\n                [[name: "words@10.0.0.7"\n                gossip: .Open]]\n            })?\n        } catch { e => {\n            std.sys.Stdio.eprintln(e.message())\n            return 1\n        } }\n        defer node.close()\n        let _ = all { serve(node)?, node.serve() }\n        0\n    }\n}',
+['Node','about 40 µs','// words/src/main.blood\nnamespace words\n\nfn count(text: str) -> erl_dist.Term {\n    let seen: Map<str, i64> = Map.new()\n    for w in text.split(" ") {\n        seen.update_or_insert_str(w,\n            { => 1 }, { mut n => n += 1 })\n    }\n    let pairs: Vec<(erl_dist.Term, erl_dist.Term)> = []\n    for w in seen.keys_view() {\n        pairs.push((erl_dist.text(w),\n            .Int(seen.lookup(w) ?? 0)))\n    }\n    .Map(move pairs)\n}\n\n// the process :words of this node\nfn serve(node: erl_dist.Node)\n    fails { erl_dist.DistError, erl_dist.Stopped } {\n    let inbox = [[node.register("words")?]]\n    defer node.unregister(move inbox,\n        erl_dist.atom("normal"))\n    while true {\n        match inbox.receive()? {\n            [[.Call { from, request } => node.reply(from,\n                count(request.as_text() ?? ""))]]\n            _ => {}\n        }\n    }\n}\n\npub fn main() -> u8\n    fails { erl_dist.DistError, erl_dist.Stopped } {\n    provide { std.sys.Host, std.tasks.PoolTasks } {\n        let node = try {\n            erl_dist.Node.start(erl_dist.Settings {\n                [[name: "words@10.0.0.7"\n                gossip: .Open]]\n            })?\n        } catch { e => {\n            std.sys.Stdio.eprintln(e.message())\n            return 1\n        } }\n        defer node.close()\n        let _ = all { serve(node)?, node.serve() }\n        0\n    }\n}',
  '# lib/my_app/application.ex\ndefmodule MyApp.Application do\n  use Application\n\n  def start(_type, _args) do\n    topologies = [\n      blood: [[[strategy: Cluster.Strategy.Gossip]]]\n    ]\n\n    children = [\n      {Cluster.Supervisor,\n       [topologies, [name: MyApp.Cluster]]}\n    ]\n\n    Supervisor.start_link(children,\n      strategy: :one_for_one)\n  end\nend\n\n# on the other machine, with no Erlang installed\n$ blood build words.main --release -o words\n$ RELEASE_COOKIE=.. ./words\n\niex> Node.list(:connected)\n[[[:"words@10.0.0.7"]]]\n\niex> GenServer.call({:words, :"words@10.0.0.7"},\n...>   "to be or not to be")\n[[%{"be" => 2, "not" => 1, "or" => 1, "to" => 2}]]',
  'A Blood program on a machine of its own, which needs no Erlang. It speaks Erlang\'s distribution protocol, so libcluster finds it and your code talks to it as to any other node. It can call yours too. The time is for one on the same machine. Run it only on networks you trust: whoever has the cookie controls the cluster.']];
 const paint=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/^(?:#|\/\/) .*$/gm,'<i>$&</i>').replace(/\[\[([^]*?)\]\](?!\])/g,'<b class="y">$1</b>');
 const btns=modes.map((m,i)=>{const b=document.createElement('button');b.type='button';b.innerHTML=`${m[0]}<small>${m[1]}</small>`;b.onclick=()=>pick(i);$('modes').append(b);return b});
 const pick=i=>{btns.forEach((b,j)=>b.setAttribute('aria-pressed',i===j));$('mode-code').innerHTML=paint(modes[i][2]);$('mode-out').innerHTML=paint(modes[i][3]);$('mode-why').textContent=modes[i][4]};
 pick(1);
-$('bars').innerHTML=[['Count 20,000 words',0.68],['Add two integers',0.72],['Scale 10,000 maps',0.88],['Look up a word in a kept table',1.00],['Compute (Collatz to 100,000)',1.15],['Upcase a 1 MB binary',1.27]].map(([n,x])=>`<div class="row"><span>${n}</span><b>${x.toFixed(2)}×</b><div class="track"><div style="width:${x*18}%"></div></div></div>`).join('');
+$('bars').innerHTML=[['Count 20,000 words',0.70],['Add two integers',0.72],['Scale 10,000 maps',0.88],['Look up a word in a kept table',0.99],['Compute (Collatz to 100,000)',1.14],['Upcase a 1 MB binary',1.33]].map(([n,x])=>`<div class="row"><span>${n}</span><b>${x.toFixed(2)}×</b><div class="track"><div style="width:${x*18}%"></div></div></div>`).join('');
 }
 </script>
 </body>

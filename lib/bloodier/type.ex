@@ -78,6 +78,9 @@ defmodule Bloodier.Type do
   def edited?(%{mode: :mut, type: {:ref, _}}), do: false
   def edited?(p), do: p.mode == :mut
 
+  @doc "Whether a value of this type can be told to be large at once: a binary, a list or a map."
+  def sized?(t), do: t == :str or (is_tuple(t) and elem(t, 0) in [:vec, :slice, :map])
+
   @doc "The first answer other than `nil` that `fun` gives for `type` or a type inside it."
   def find(type, decls, fun), do: type |> all(decls) |> Enum.find_value(fun)
 

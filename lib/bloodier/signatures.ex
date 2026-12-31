@@ -92,6 +92,27 @@ defmodule Bloodier.Signatures do
     end
   end
 
+  defp schedule!(_, _, schedule, _) when schedule in [:normal, :dirty_cpu, :dirty_io], do: :ok
+
+  defp schedule!(config, short, {:dirty_cpu, above: n}, params) when is_integer(n) and n > 0 do
+    if not Enum.any?(params, &Type.sized?(&1.type)),
+      do:
+        error!(
+          config,
+          :unknown_option,
+          "`above:` goes by the size of the arguments, and #{short} takes no binary, list or map",
+          at: short,
+          fix: "use `schedule: :dirty_cpu` if it is slow, and leave it out if not"
+        )
+  end
+
+  defp schedule!(config, short, schedule, _),
+    do:
+      error!(config, :unknown_option, "unknown schedule #{inspect(schedule)}",
+        at: short,
+        fix: "use :normal, :dirty_cpu, :dirty_io or `{:dirty_cpu, above: 16_384}`"
+      )
+
   defp describe(config, f, doc, decls) do
     short = Type.short(f.name)
 
@@ -167,12 +188,7 @@ defmodule Bloodier.Signatures do
           _ -> :dirty_io
         end
 
-    if schedule not in [:normal, :dirty_cpu, :dirty_io],
-      do:
-        error!(config, :unknown_option, "unknown schedule #{inspect(schedule)}",
-          at: short,
-          fix: "use :normal, :dirty_cpu or :dirty_io"
-        )
+    schedule!(config, short, schedule, params)
 
     edited = Enum.find(params, &Type.edited?/1)
     spec = Type.spec(if edited, do: edited.type, else: ret)

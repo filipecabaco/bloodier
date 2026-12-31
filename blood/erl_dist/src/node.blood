@@ -293,7 +293,7 @@ fn Node.peer(n: Node, node: str) -> u64 fails { DistError } {
 }
 /// Sends a message, as `send/2` does. As there, nobody says whether the process exists.
 pub fn Node.send(n: Node, to: Process, message: Term) fails { DistError } {
-    if to.node == n.me.name { let _ = n.deliver(to.to, mail_of(message)); return }
+    if to.node == n.me.name { let _ = n.deliver(to.to, mail_of(message.clone())); return }
     if !n.push(n.peer(to.node)?, message_to(n.me, to.to, message)) { fail .NotConnected(to.node.clone()) }
 }
 /// Sends what `handle_cast/2` of a `GenServer` gets.
@@ -304,7 +304,9 @@ pub fn Node.cast(n: Node, to: Process, message: Term) fails { DistError } {
 pub fn Node.reply(n: Node, to: Caller, answer: Term) {
     let address = reply_address(to.from)
     let .Some(p) = Process.of(address) else { return }
-    let _ = try n.send(p, .Tuple([to.from[1].clone(), answer.clone()]))
+    if p.node == n.me.name { let _ = n.deliver(p.to, .Info(.Tuple([to.from[1].clone(), answer.clone()]))); return }
+    let peer = try { n.peer(p.node)? } catch { _ => return }
+    let _ = n.push(peer, answer_to(n.me, p.to, to.from[1], answer))
 }
 /// Monitors a process elsewhere. The mailbox gets one `.Down` with this reference when the
 /// process ends, does not exist, or cannot be reached any more.
@@ -372,12 +374,16 @@ pub fn Node.rpc(n: Node, node: str, module: str, function: str, move args: Vec<T
 
 // -- what comes in -----------------------------------------------------------
 
-fn mail_of(message: Term) -> Mail {
-    if message.as_tuple(3) is .Some(m) { if m[0].is_atom("$$gen_call") { if m[1].as_tuple(2) is .Some(from) {
-        return .Call { from: Caller { from: from.clone() }, request: m[2].clone() }
-    } } }
-    if message.as_tuple(2) is .Some(m) { if m[0].is_atom("$$gen_cast") { return .Cast(m[1].clone()) } }
-    .Info(message.clone())
+/// A message can be large, so its parts are taken out of it and not copied.
+fn mail_of(move message: Term) -> Mail {
+    let .Tuple(m) = message else { return .Info(move message) }
+    let call = m.len() == 3 && m[0].is_atom("$$gen_call") && (if m[1] is .Tuple(from) { from.len() == 2 } else { false })
+    if !call && !(m.len() == 2 && m[0].is_atom("$$gen_cast")) { return .Info(move message) }
+    let .Tuple(parts) = move message else { return .Info(atom("")) }
+    let last = parts.try_remove(parts.len() - 1) ?? atom("")
+    if !call { return .Cast(move last) }
+    let .Some(.Tuple(from)) = parts.try_remove(1) else { return .Info(atom("")) }
+    .Call { from: Caller { from: move from }, request: move last }
 }
 fn Slot.is_for(s: Slot, to: Term) -> bool {
     match to {
@@ -394,8 +400,8 @@ fn Node.deliver(n: Node, to: Term, move mail: Mail) -> bool {
 }
 
 fn Node.take(n: Node, peer: u64, b: [u8]) fails { DistError } {
-    match read_frame(n.me, b)? {
-        .Message { to, message } => if !n.for_scope(peer, to, message) { let _ = n.deliver(to, mail_of(message)) }
+    match move read_frame(n.me, b)? {
+        .Message { to, message } => if !n.for_scope(peer, to, message) { let _ = n.deliver(to, mail_of(move message)) }
         .Exit { from, to, reason } => { let _ = n.deliver(to, .Exit { from: from.clone(), reason: reason.clone() }) }
         .Down { reference, reason } => {
             n.scope_ended(reference)
@@ -597,16 +603,18 @@ fn Node.talk(n: Node, move fd: std.os.Fd, node: str, id: u64) needs { std.sys.Ne
                     .Err(e) => if e == .Timeout { .Some(TICK.to_vec()) } else { .None }
                 }
                 let .Some(frame) = move next else { break }
-                if (try std.sys.Net.send(fd, frame)).is_err() { break }
+                let frames: Vec<Vec<u8>> = [move frame]
+                let _ = out.drain(mut frames)
+                if (try write_all(fd, frames)).is_err() { break }
             }
             std.tasks.CancelToken.cancel(token)
         }
         let reader = fork {
-            let buf = std.bytes.Bytes.new()
+            let inbound = Inbound.new()
             try { while true {
-                let b = next_frame(fd, mut buf)?
+                let (from, to) = inbound.next(fd)?
                 heard.store(std.sys.Clock.now(), .Relaxed)
-                n.take(id, b)?
+                n.take(id, inbound.buf.view_range(from, to))?
             } } catch { _ => {} }
             std.tasks.CancelToken.cancel(token)
         }

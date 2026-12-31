@@ -76,6 +76,15 @@ pub fn encode_into(mut out: std.bytes.Bytes, t: Term) {
     put(mut out, t)
 }
 
+/// The tuple of both, without making it first.
+fn encode_pair(mut out: std.bytes.Bytes, a: Term, b: Term) {
+    out.push_byte(131)
+    out.push_byte(104)
+    out.push_byte(2)
+    put(mut out, a)
+    put(mut out, b)
+}
+
 priv fn put(mut out: std.bytes.Bytes, t: Term) {
     match t {
         .Int(n) => put_int(mut out, n)

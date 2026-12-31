@@ -103,18 +103,21 @@ defmodule Bloodier.Port do
   """
   alias Bloodier.{Artifacts, Callback, Port.Worker, PortError, Telemetry}
 
-  @options [
-    :size,
-    :timeout,
-    :queue_timeout,
-    :max_queue,
-    :max_calls,
-    :start_timeout,
-    :max_memory,
-    :max_reply,
-    :files,
-    :sandbox
+  @defaults [
+    size: 1,
+    timeout: 60_000,
+    queue_timeout: 60_000,
+    max_queue: 10_000,
+    max_calls: :infinity,
+    start_timeout: 10_000,
+    max_memory: :infinity,
+    max_reply: 64_000_000,
+    files: nil,
+    sandbox: true
   ]
+  @options Keyword.keys(@defaults)
+  # What the worker needs to know of them. The rest is for the launcher.
+  @limits @options -- [:max_memory, :files, :sandbox]
   @doc false
   def options, do: @options
 
@@ -150,8 +153,7 @@ defmodule Bloodier.Port do
   defp settings(module, opts) do
     info = module.__bloodier__()
     {start, opts} = Keyword.pop(opts, :start, [])
-    opts = Keyword.merge(info.config.port, opts)
-    size = Keyword.get(opts, :size, 1)
+    opts = @defaults |> Keyword.merge(info.config.port) |> Keyword.merge(opts)
 
     case Keyword.keys(opts) -- @options do
       [] ->
@@ -163,29 +165,25 @@ defmodule Bloodier.Port do
 
     limits!(opts)
 
-    %{
+    opts
+    |> Keyword.take(@limits)
+    |> Map.new()
+    |> Map.merge(%{
       name: name(module),
       module: module,
       library: info.library,
-      size: size,
-      start: start(module, info, start, size),
+      start: start(module, info, start, opts[:size]),
       structs: structs(info),
-      start_timeout: Keyword.get(opts, :start_timeout, 10_000),
-      timeout: Keyword.get(opts, :timeout, 60_000),
-      queue_timeout: Keyword.get(opts, :queue_timeout, 60_000),
-      max_queue: Keyword.get(opts, :max_queue, 10_000),
-      max_calls: Keyword.get(opts, :max_calls, :infinity),
       path: native(info, info.launcher),
-      max_reply: Keyword.get(opts, :max_reply, 64_000_000),
       args: args(module, info, opts),
       env?: :env in info.config.allow
-    }
+    })
   end
 
   @doc false
   def limits!(opts) do
     # Memory is checked with the arguments of the launcher.
-    for {key, value} <- opts, key not in [:files, :sandbox, :max_memory] do
+    for {key, value} <- opts, key in @limits do
       ok? = is_integer(value) and value > 0
       none? = value == :infinity and key not in [:size, :max_reply]
 
@@ -241,7 +239,7 @@ defmodule Bloodier.Port do
   end
 
   defp memory(opts) do
-    case Keyword.get(opts, :max_memory, :infinity) do
+    case opts[:max_memory] do
       :infinity ->
         "0"
 
@@ -254,7 +252,7 @@ defmodule Bloodier.Port do
   end
 
   defp sandbox(module, allow, opts) do
-    on? = Keyword.get(opts, :sandbox, true) and :process not in allow
+    on? = opts[:sandbox] and :process not in allow
     files = opts[:files]
 
     cond do

@@ -437,16 +437,17 @@ defmodule Bloodier.Codegen.Blood do
             read_number(t, "argv.a#{n}", "a#{n}", no)
 
           t == :str or t in @bytes ->
-            "    let b#{n} = no_binary()\n    if Env.inspect(env, argv.a#{n}, mut b#{n}) == 0 { #{no} }\n" <>
-              edit(Enum.at(f.params, n), n)
+            "    let b#{n} = no_binary()\n    if Env.inspect(env, argv.a#{n}, mut b#{n}) == 0 { #{no} }\n"
 
           true ->
             ""
         end
       end
 
+    edits = for {p, n} <- Enum.with_index(f.params), do: edit(p, n)
+
     {slow_from, slow_to} =
-      if ctx.slow? and f.schedule == :normal,
+      if ctx.slow? and f.schedule not in [:dirty_cpu, :dirty_io],
         do:
           {"    let began = Env.now(2)\n",
            "    let us = Env.now(2).wrapping_sub(began)\n    if us >= 1000 { let _ = Glue.took(Env.atoms(env), #{i}, us) }\n"},
@@ -487,7 +488,7 @@ defmodule Bloodier.Codegen.Blood do
 
     outer = """
     @c_fn("#{p}_nif_#{i}", signal_safe: true) pub fn nif_#{i}(env: u64, argc: i32, argv: #{argv(length(f.params))}) -> u64#{needs} {
-    #{wait}#{reads}#{lock}#{slow_from}    let r = Glue.go_#{i}(#{first}#{given})
+    #{wait}#{reads}#{large(call)}#{edits}#{lock}#{slow_from}    let r = Glue.go_#{i}(#{first}#{given})
         let code = if #{trap} { Glue.trap_code() } else { 0 }
     #{if call.many?, do: "    let error = if code != 0 { stopped(env, #{i}, code) } else { 0 }\n"}#{unlock}    if code != 0 { return #{if call.many?, do: "error", else: "stopped(env, #{i}, code)"} }
     #{retry}#{slow_to}    #{made_term(call, "Glue.unusable(env, #{atoms}, #{i})")}
@@ -497,11 +498,40 @@ defmodule Bloodier.Codegen.Blood do
     outer <> go(call, ctx)
   end
 
+  # With `{:dirty_cpu, above: size}` only calls with a large argument pay for the way to another
+  # scheduler, which costs more than most small calls. Nothing here may trap, so sizes are not added up.
+  defp large(%{f: %{schedule: {:dirty_cpu, above: size}} = f} = call) do
+    sized =
+      for {%{type: t}, n} <- Enum.with_index(f.params), Type.sized?(t) do
+        cond do
+          t == :str or t in @bytes ->
+            {"", "b#{n}.size > #{size}"}
+
+          match?({:map, _, _}, t) ->
+            {"    let size_#{n}: u64 = 0\n",
+             "Env.get_map_size(env, argv.a#{n}, mut size_#{n}) != 0 && size_#{n} > #{size}"}
+
+          true ->
+            {"    let size_#{n}: u32 = 0\n",
+             "Env.get_list_length(env, argv.a#{n}, mut size_#{n}) != 0 && size_#{n}.to_u64() > #{size}"}
+        end
+      end
+
+    large = Enum.map_join(sized, " || ", fn {_, test} -> "(#{test})" end)
+
+    [
+      Enum.map(sized, &elem(&1, 0)),
+      "    if (#{large}) && Env.thread_kind() == 1 { return #{again(call)} }\n"
+    ]
+  end
+
+  defp large(_), do: ""
+
   defp again(%{i: i, f: f}),
     do: "Glue.again_#{i}(env, c#{inspect(f.short)}, DIRTY_CPU, Glue.at_#{i}(), argc, argv)"
 
   # The function changes a copy in the place where Erlang keeps it, the cheapest way to return one.
-  defp edit(%{mode: :mut}, n) do
+  defp edit(%{mode: :mut, type: {:slice, @byte}}, n) do
     """
         let t#{n}: u64 = 0
         let p#{n} = Env.new_binary(env, b#{n}.size, mut t#{n})
@@ -746,7 +776,7 @@ defmodule Bloodier.Codegen.Blood do
             do: {f.short |> Bloodier.Callback.start() |> Atom.to_string(), 1},
             else: {f.short, 0}
 
-        flag = if extra == 1, do: 0, else: %{normal: 0, dirty_cpu: 1, dirty_io: 2}[f.schedule]
+        flag = if extra == 1, do: 0, else: Map.get(%{dirty_cpu: 1, dirty_io: 2}, f.schedule, 0)
         {name, length(f.params) + extra, flag}
       end
 

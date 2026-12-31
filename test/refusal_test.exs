@@ -11,6 +11,10 @@ defmodule Bloodier.RefusalTest do
     assert_refused(__MODULE__, [
       {"Schedule", "nifs: [v: [schedule: :fast]]", @v,
        message: "unknown schedule :fast", fix: "dirty_cpu"},
+      {"AboveNone", "nifs: [v: [schedule: {:dirty_cpu, above: 9}]]", @v,
+       message: "v takes no binary, list or map", fix: "schedule: :dirty_cpu"},
+      {"AboveZero", "nifs: [v: [schedule: {:dirty_cpu, above: 0}]]", @v,
+       message: "unknown schedule", fix: "above: 16_384"},
       {"Struct", "structs: [Nope: URI]", "pub struct P { x: u8 }\npub fn f(p: P) -> u8 { p.x }",
        message: "`structs:` names Nope", fix: "the structs in use are: P"},
       {"State", "port: true, state: [1]", @v,

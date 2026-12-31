@@ -36,6 +36,51 @@ defmodule Bloodier.ToolchainTest do
   end
 
   @tag :tmp_dir
+  # Blood builds in a fraction of a second, which only helps if we do not call it for nothing.
+  test "an edit runs each compiler as few times as it can", %{tmp_dir: dir} do
+    log = Path.join(dir, "log")
+
+    shim = fn name, program, word ->
+      path = Path.join(dir, name)
+      File.write!(path, "#!/bin/sh\necho \"#{word}\" >> #{log}\nexec #{program} \"$@\"\n")
+      File.chmod!(path, 0o755)
+      path
+    end
+
+    env = %{
+      "BLOODIER_BLOOD" => shim.("blood", Toolchain.blood(), "$1 $2"),
+      "CC" => shim.("cc", System.get_env("CC") || "cc", "cc")
+    }
+
+    ran = fn opts, head, k ->
+      File.write!(log, "")
+      blood = "pub fn salted(a: u64) -> u64 { a ^ #{k} }"
+
+      ExUnit.CaptureIO.capture_io(:stderr, fn ->
+        Bloodier.Sample.define(
+          "Bloodier.Edited",
+          "Bloodier, otp_app: :bloodier#{opts}\n  #{head}",
+          blood
+        )
+      end)
+
+      log |> File.read!() |> String.split("\n", trim: true) |> Enum.reject(&(&1 =~ "--version"))
+    end
+
+    salt = System.os_time()
+    edit = ["check --all-errors", "--json map", "--json show", "build bloodier_glue", "cc"]
+
+    with_env(env, fn ->
+      for opts <- ["", ", port: true"] do
+        ran.(opts, "", salt)
+        assert ran.(opts, "", salt + 1) == edit
+        # Neither an edit of the Elixir code nor going back to a known state builds anything.
+        assert ran.(opts, "def hi, do: 1", salt + 1) == []
+      end
+    end)
+  end
+
+  @tag :tmp_dir
   test "a compiler that does not run is explained", %{tmp_dir: dir} do
     fake = Path.join(dir, "blood")
 

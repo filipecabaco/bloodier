@@ -252,7 +252,8 @@ pub fn at(xs: [u64], i: u64) -> Option<u64> {
 - Floats must be floats: `1.0`, not `1`.
 - `[u8]` and `Vec<u8>` are binaries, never lists.
 - Structs are maps with atom keys. Enums are `:name`, `{:name, a, b}` or `{:name, %{field: a}}`.
-- Give calls that run longer than about 1 ms `nifs: [name: [schedule: :dirty_cpu]]`.
+- Give calls that run longer than about 1 ms `nifs: [name: [schedule: :dirty_cpu]]`. If only large arguments take
+  that long, use `schedule: {:dirty_cpu, above: 16_384}`: bytes of a binary, or items of a list or map.
 - Set `max_steps:` when input decides how long a loop runs. It cannot be combined with
   `allow: [:threads]`: use a port with `timeout:` there.
 - Allow only the services the code needs, such as `allow: [:fs]`. Do not add one just to silence an

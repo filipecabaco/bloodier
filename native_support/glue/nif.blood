@@ -16,6 +16,7 @@ shareable extern service Env {
     fn is_empty_list(env: u64, t: u64) -> i32 = "enif_is_empty_list"
     fn is_map(env: u64, t: u64) -> i32 = "enif_is_map"
     fn get_map_size(env: u64, t: u64, mut n: u64) -> i32 = "enif_get_map_size"
+    fn get_list_length(env: u64, t: u64, mut n: u32) -> i32 = "enif_get_list_length"
     fn get_map_value(env: u64, t: u64, key: u64, mut value: u64) -> i32 = "enif_get_map_value"
     fn make_int64(env: u64, v: i64) -> u64 = "enif_make_long"
     fn make_uint64(env: u64, v: u64) -> u64 = "enif_make_ulong"
@@ -154,7 +155,7 @@ fn took(k: Atoms, f: u32, us: i64) needs { Env } {
     if times != 3 { return }
     let (name, arity) = about(f)
     let module = if MODULE.starts_with("Elixir.") { MODULE[7..MODULE.len()] } else { MODULE }
-    let text = "warning: $module.$name/$arity took $us us on a normal scheduler, and other processes wait for that long\n  fix: `nifs: [$name: [schedule: :dirty_cpu]]` in `use Bloodier`, or give each call less work\n"
+    let text = "warning: $module.$name/$arity took $us us on a normal scheduler, and other processes wait for that long\n  fix: `nifs: [$name: [schedule: :dirty_cpu]]` in `use Bloodier`, `{:dirty_cpu, above: 16_384}` if only large arguments are slow, or give each call less work\n"
     let _ = Env.error_text(2, text, text.len())
 }
 
