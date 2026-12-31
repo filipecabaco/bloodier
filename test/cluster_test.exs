@@ -653,7 +653,10 @@ defmodule Bloodier.ClusterTest do
 
     code = """
     pongs = for n <- [:"#{a.node}", :"#{b.node}"], do: Node.ping(n)
-    IO.inspect({pongs, GenServer.call({:peer, :"#{a.node}"}, :nodes) |> Enum.sort()})
+    nodes = fn -> GenServer.call({:peer, :"#{a.node}"}, :nodes) end
+    # The second dials the first in its own time.
+    Enum.any?(1..100, fn _ -> :"#{b.node}" in nodes.() or Process.sleep(50) != :ok end)
+    IO.inspect({pongs, nodes.()})
     """
 
     args = ["--name", "vm#{port}@127.0.0.1", "--cookie", "#{Node.get_cookie()}", "-e", code]
