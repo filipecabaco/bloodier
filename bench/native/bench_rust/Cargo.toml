@@ -1,0 +1,15 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustler = "0.37"
+regex = "1"
+
+# Blood traps on integer overflow, so Rust checks for it here too.
+[profile.release]
+overflow-checks = true

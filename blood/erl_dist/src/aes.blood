@@ -1,0 +1,138 @@
+namespace erl_dist
+// AES-256 in CBC mode, which libcluster's gossip uses when it has a `secret:`, and std does not
+// offer. It is there to understand that gossip and for nothing else: the mode does not show
+// whether someone changed a message, and lookups in tables can leak the key to other programs on
+// the same machine.
+
+struct Aes { sbox: Vec<u8>, back: Vec<u8>, keys: Vec<u8> }
+
+const ROUNDS: u64 = 14
+
+/// Multiplies in the field of AES.
+fn times(a: u8, b: u8) -> u8 {
+    let x = a.to_u32()
+    let y = b.to_u32()
+    let out: u32 = 0
+    while y != 0 {
+        if y & 1 == 1 { out = out ^ x }
+        x = x << 1
+        if x & 0x100 != 0 { x = x ^ 0x11B }
+        y = y >> 1
+    }
+    out.to_u8()
+}
+
+fn Aes.new(key: [u8]) -> Aes {
+    let sbox: Vec<u8> = Vec.filled(256, 0u8)
+    let back: Vec<u8> = Vec.filled(256, 0u8)
+    // Walks through all numbers but 0: `p` as powers of 3, and `q` as their inverses.
+    let p: u8 = 1
+    let q: u8 = 1
+    for _ in 0..255 {
+        p = times(p, 3)
+        q = times(q, 0xF6)
+        let w = q.to_u32() | (q.to_u32() << 8)
+        let s = ((w ^ (w >> 7) ^ (w >> 6) ^ (w >> 5) ^ (w >> 4)) & 0xFF) ^ 0x63
+        sbox[p.to_u64()] = s.to_u8()
+        back[s.to_u64()] = p
+    }
+    sbox[0] = 0x63
+    back[0x63] = 0
+    let keys = key.to_vec()
+    let round: u8 = 1
+    while keys.len() < 16 * (ROUNDS + 1) {
+        let n = keys.len()
+        let word: Vec<u8> = [keys[n - 4], keys[n - 3], keys[n - 2], keys[n - 1]]
+        if n % 32 == 0 {
+            word = [sbox[word[1].to_u64()] ^ round, sbox[word[2].to_u64()], sbox[word[3].to_u64()], sbox[word[0].to_u64()]]
+            round = times(round, 2)
+        } else if n % 32 == 16 {
+            word = [sbox[word[0].to_u64()], sbox[word[1].to_u64()], sbox[word[2].to_u64()], sbox[word[3].to_u64()]]
+        }
+        for i in 0..4 { let b = keys[n - 32 + i] ^ word[i]; keys.push(b) }
+    }
+    Aes { sbox: move sbox, back: move back, keys: move keys }
+}
+fn Aes.add_key(a: Aes, mut b: Vec<u8>, round: u64) { for i in 0..16 { b[i] = b[i] ^ a.keys[16 * round + i] } }
+/// Each column becomes a sum of its bytes, multiplied by these four.
+fn mix(mut b: Vec<u8>, by: [u8]) {
+    let old = b.clone()
+    for c in 0..4 { for r in 0..4 {
+        let sum: u8 = 0
+        for i in 0..4 { sum = sum ^ times(old[4 * c + i], by[(i + 4 - r) % 4]) }
+        b[4 * c + r] = sum
+    } }
+}
+fn Aes.seal(a: Aes, mut b: Vec<u8>) {
+    a.add_key(mut b, 0)
+    for round in 1..ROUNDS + 1 {
+        let old = b.clone()
+        for c in 0..4 { for r in 0..4 { b[4 * c + r] = a.sbox[old[4 * ((c + r) % 4) + r].to_u64()] } }
+        if round < ROUNDS { mix(mut b, [2, 3, 1, 1]) }
+        a.add_key(mut b, round)
+    }
+}
+fn Aes.open(a: Aes, mut b: Vec<u8>) {
+    for back in 0..ROUNDS {
+        a.add_key(mut b, ROUNDS - back)
+        if back > 0 { mix(mut b, [14, 11, 13, 9]) }
+        let old = b.clone()
+        for c in 0..4 { for r in 0..4 { b[4 * ((c + r) % 4) + r] = a.back[old[4 * c + r].to_u64()] } }
+    }
+    a.add_key(mut b, 0)
+}
+
+/// Encrypts, after padding to whole blocks.
+priv fn cbc_seal(key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> {
+    let a = Aes.new(key)
+    let text = plain.to_vec()
+    let pad = 16 - text.len() % 16
+    for _ in 0..pad { text.push(pad.to_u8()) }
+    let out: Vec<u8> = []
+    let last = iv.to_vec()
+    for at in 0..text.len() / 16 {
+        for i in 0..16 { last[i] = last[i] ^ text[16 * at + i] }
+        a.seal(mut last)
+        for b in last { out.push(b) }
+    }
+    out
+}
+/// Nothing, if it was made with another key.
+priv fn cbc_open(key: [u8], iv: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() == 0 || sealed.len() % 16 != 0 { return .None }
+    let a = Aes.new(key)
+    let out: Vec<u8> = []
+    for at in 0..sealed.len() / 16 {
+        let block = sealed[16 * at..16 * at + 16].to_vec()
+        a.open(mut block)
+        for i in 0..16 { out.push(block[i] ^ (if at == 0 { iv[i] } else { sealed[16 * (at - 1) + i] })) }
+    }
+    let pad = out[out.len() - 1].to_u64()
+    if pad == 0 || pad > 16 { return .None }
+    for i in out.len() - pad..out.len() { if out[i].to_u64() != pad { return .None } }
+    out.truncate(out.len() - pad)
+    .Some(move out)
+}
+
+test "one block, as in FIPS 197, C.3" {
+    let key: Vec<u8> = []
+    for i in 0..32u8 { key.push(i) }
+    let a = Aes.new(key)
+    let b = std.enc.hex_decode_vec("00112233445566778899aabbccddeeff")?
+    a.seal(mut b)
+    assert std.enc.hex_str(b) == "8ea2b7ca516745bfeafc49904b496089"
+    a.open(mut b)
+    assert std.enc.hex_str(b) == "00112233445566778899aabbccddeeff"
+}
+test "what is sealed can be opened, with the same key only" {
+    let key = std.crypto.sha256(std.bytes.of_str("a"))
+    let other = std.crypto.sha256(std.bytes.of_str("b"))
+    let iv: Vec<u8> = Vec.filled(16, 7u8)
+    for n in 0..40 {
+        let plain: Vec<u8> = Vec.filled(n, 65u8)
+        let sealed = cbc_seal(key, iv, plain)
+        assert cbc_open(key, iv, sealed) == .Some(plain.clone())
+        assert cbc_open(other, iv, sealed) != .Some(plain.clone())
+    }
+    assert cbc_open(key, iv, [1, 2, 3]).is_none()
+}

@@ -1,0 +1,251 @@
+namespace bloodier_glue
+// NIFs that call back into Elixir. Their Blood code runs on a thread of its own, since it waits
+// for the caller, and waiting on a scheduler would keep others from running. The caller serves
+// the calls from its own process, see Bloodier.Callback.
+
+shareable extern service Tasks {
+    fn open_type(env: u64, name: std.ffi.CStr, init: TypeInit, flags: i32, tried: u64) -> u64 = "enif_open_resource_type_x"
+    fn alloc(kind: u64, n: u64) -> u64 = "enif_alloc_resource"
+    fn release(obj: u64) -> () = "enif_release_resource"
+    fn resource(env: u64, obj: u64) -> u64 = "enif_make_resource"
+    fn get(env: u64, t: u64, kind: u64, mut obj: u64) -> i32 = "enif_get_resource"
+    fn new_env() -> u64 = "enif_alloc_env"
+    fn free_env(env: u64) -> () = "enif_free_env"
+    fn clear_env(env: u64) -> () = "enif_clear_env"
+    fn copy_term(env: u64, t: u64) -> u64 = "enif_make_copy"
+    fn me(env: u64, mut pid: u64) -> u64 = "enif_self"
+    fn monitor(env: u64, obj: u64, pid: Pid, mut monitor: Watch) -> i32 = "enif_monitor_process"
+    fn send(env: u64, to: Pid, message_env: u64, message: u64) -> i32 = "enif_send"
+    fn put(to: u64, task: Task, n: u64) -> u64 = "memcpy"
+    fn read(mut task: Task, from: u64, n: u64) -> u64 = "memcpy"
+    fn clock(which: i32, mut t: Time) -> i32 = "clock_gettime"
+    fn attr_init(@ptr mut attr: [u64]) -> i32 = "pthread_attr_init"
+    fn attr_detached(@ptr mut attr: [u64], how: i32) -> i32 = "pthread_attr_setdetachstate"
+    fn attr_stack(@ptr mut attr: [u64], n: u64) -> i32 = "pthread_attr_setstacksize"
+    fn attr_end(@ptr mut attr: [u64]) -> i32 = "pthread_attr_destroy"
+    fn start(mut thread: u64, @ptr attr: [u64], run: std.ffi.CFn<u64>, arg: u64) -> i32 = "pthread_create"
+}
+@repr(C) @derive(Copy) pub struct TypeInit { dtor: std.ffi.CFn<u64>, stop: u64, down: std.ffi.CFn<u64>, members: i32, dyncall: u64 }
+@repr(C) @derive(Copy) pub struct Time { sec: i64, nsec: i64 }
+@repr(C) @derive(Copy) pub struct Pid { pid: u64 }
+@repr(C) @derive(Copy) pub struct Watch { a: u64, b: u64, c: u64, d: u64 }
+/// One call, in the memory of its resource.
+@repr(C) @derive(Copy) pub struct Task {
+    // What `note` and `throw` in nif.blood write.
+    noted: u64, raised: u64
+    index: u32, argc: u32
+    /// The arguments, the result, and what each call back sends and gets.
+    given: u64, out: u64, ask: u64, answer: u64
+    /// Marks messages to the caller.
+    mark: u64
+    /// A list of the arguments.
+    args: u64
+    caller: Pid, watch: Watch
+    /// Boxes with the two ends of a channel for answers.
+    sink: u64, answers: u64
+}
+
+@derive(Copy) enum Answer { Value(u64), Gone }
+struct Pool {
+    waiting: std.sync.Channel<u64>
+    idle: std.sync.Atomic<u64>, threads: std.sync.Atomic<u64>, grown: std.sync.Atomic<i64>
+}
+/// Calls queue when there are this many, see [[stuck]].
+const MAX_THREADS: u64 = 256
+const STUCK_MS: i64 = 10
+const MS: u64 = 1_000_000
+
+/// Puts a value where a number finds it again, or answers 0.
+fn boxed<T: ?Discard + std.Portable + std.Storable>(move v: T, drop: |move T| -> ()) -> u64 {
+    match move std.hot.try_box_new_shared<T>(move v) {
+        .Ok(raw) => raw
+        .Err(back) => {
+            drop(move back)
+            0
+        }
+    }
+}
+fn new_pool() -> std.sync.Shared<Pool> {
+    std.sync.Shared.new(Pool { waiting: std.sync.Channel.unbounded<u64>(), idle: std.sync.Atomic.new(0), threads: std.sync.Atomic.new(0), grown: std.sync.Atomic.new(-(1i64 << 62)) })
+}
+fn release_pool(move p: std.sync.Shared<Pool>) { std.sync.Shared.release_with(move p, { move p => end_pool(move p) }) }
+fn task_at(at: u64) -> Task needs { Tasks } {
+    let t = Task { noted: 0, raised: 0, index: 0, argc: 0, given: 0, out: 0, ask: 0, answer: 0, mark: 0, args: 0, caller: Pid { pid: 0 }, watch: Watch { a: 0, b: 0, c: 0, d: 0 }, sink: 0, answers: 0 }
+    if at != 0 { let _ = Tasks.read(mut t, at, std.mem.size_of<Task>()) }
+    t
+}
+fn pool(k: Atoms) -> std.sync.Shared<Pool> {
+    leased<std.sync.Shared<Pool>, std.sync.Shared<Pool>>(k.pool, POOL) { mut own => own.share() }
+}
+const POOL: std.hot.BoxKey<std.sync.Shared<Pool>> = std.hot.box_key<std.sync.Shared<Pool>>()
+const SINK: std.hot.BoxKey<std.sync.Sink<Answer>> = std.hot.box_key<std.sync.Sink<Answer>>()
+const ANSWERS: std.hot.BoxKey<std.sync.Channel<Answer>> = std.hot.box_key<std.sync.Channel<Answer>>()
+fn tasks_open(env: u64, mut k: Atoms) -> bool needs { Env, Tasks, Glue } {
+    k.task_type = Tasks.open_type(env, c"bloodier 3 call", TypeInit { dtor: Glue.at_task_dtor(), stop: 0, down: Glue.at_task_down(), members: 3, dyncall: 0 }, 3, 0)
+    if k.task_type == 0 { return false }
+    if k.pool == 0 {
+        k.pool = boxed<std.sync.Shared<Pool>>(move new_pool(), { move p => release_pool(move p) })
+    }
+    true
+}
+
+/// Starts a call on a thread. The last argument is the reference that marks messages.
+fn task_start(env: u64, k: Atoms, index: u32, argv: [u64]) -> u64 needs { Env, Tasks, Glue } {
+    let at = Tasks.alloc(k.task_type, std.mem.size_of<Task>())
+    let t = task_at(0)
+    t.index = index
+    t.given = Tasks.new_env()
+    t.out = Tasks.new_env()
+    t.ask = Tasks.new_env()
+    t.answer = Tasks.new_env()
+    let argc = argv.len() - 1
+    t.args = Tasks.copy_term(t.given, Env.make_list(env, argv[0..argc]))
+    t.mark = Tasks.copy_term(t.given, argv[argc])
+    let answers = std.sync.Channel.unbounded<Answer>()
+    t.sink = boxed<std.sync.Sink<Answer>>(answers.sink(), { move s => std.sync.Sink.release(move s) })
+    t.answers = boxed<std.sync.Channel<Answer>>(move answers, { move c => std.sync.Channel.release(move c) })
+    let _ = Tasks.me(env, mut t.caller.pid)
+    let _ = Tasks.put(at, t, std.mem.size_of<Task>())
+    let watch = t.watch
+    let _ = Tasks.monitor(env, at, t.caller, mut watch)
+    let term = Tasks.resource(env, at)
+    // What is left of our own hold belongs to the thread.
+    if submit(k, at) { return term }
+    Tasks.release(at)
+    Env.raise(env, atom(env, "system_limit"))
+}
+fn submit(k: Atoms, task: u64) -> bool needs { Tasks, Glue } {
+    let p = pool(k)
+    let ok = std.sync.Shared.with(p) { p =>
+        if p.threads.load(.SeqCst) == 0 { grow(p, k) }
+        let ok = p.threads.load(.SeqCst) > 0 && p.waiting.send(task).is_ok()
+        if ok { enough(p, k) }
+        ok
+    }
+    release_pool(move p)
+    ok
+}
+/// Starts a thread if more calls wait than threads do. Whoever adds a call or stops waiting asks
+/// this afterwards, so no call is left behind.
+fn enough(p: Pool, k: Atoms) needs { Tasks, Glue } {
+    if p.waiting.len() > p.idle.load(.SeqCst) && p.threads.load(.SeqCst) < MAX_THREADS { grow(p, k) }
+}
+fn end_pool(move p: Pool) {
+    let Pool { waiting, .. } = move p
+    std.sync.Channel.release(move waiting)
+}
+fn grow(p: Pool, k: Atoms) needs { Tasks, Glue } {
+    let _ = p.threads.fetch_add(1, .SeqCst)
+    let attr: [u64; 16] = [0; 16]
+    let _ = Tasks.attr_init(mut attr)
+    let _ = Tasks.attr_detached(mut attr, if std.os.target_os() == 1 { 2 } else { 1 })
+    let _ = Tasks.attr_stack(mut attr, 8 << 20)
+    let thread: u64 = 0
+    if Tasks.start(mut thread, attr, Glue.at_worker(), k.me) != 0 { let _ = p.threads.fetch_sub(1, .AcqRel) }
+    let _ = Tasks.attr_end(mut attr)
+}
+/// Erlang tells the time only to its own threads.
+fn now_ms() -> i64 needs { Tasks } {
+    let t = Time { sec: 0, nsec: 0 }
+    let _ = Tasks.clock(if std.os.target_os() == 1 { 6 } else { 1 }, mut t)
+    t.sec * 1000 + t.nsec / 1_000_000
+}
+/// Asked by threads that have waited for Elixir a while. The answer may depend on a call in the
+/// queue, so that one must get to run: every STUCK_MS one more thread starts.
+fn stuck(k: Atoms) needs { Tasks, Glue } {
+    let p = pool(k)
+    std.sync.Shared.with(p) { p =>
+        let now = now_ms()
+        let last = p.grown.load(.Acquire)
+        if p.waiting.len() > 0 && now - last >= STUCK_MS && p.grown.compare_exchange(last, now, .AcqRel, .Acquire).1 { grow(p, k) }
+    }
+    release_pool(move p)
+}
+
+/// What comes within some microseconds, which is most of it. A thread takes longer to sleep and wake.
+fn soon<T: std.Portable>(ch: std.sync.Channel<T>) -> Option<T> {
+    for _ in 0..SPINS { if ch.try_recv() is .Ok(got) { return .Some(got) } }
+    .None
+}
+const SPINS: u32 = 2000
+
+/// The next call for this thread, or 0 if there was none for a while, and the thread ends.
+fn next_task(k: Atoms) -> u64 needs { Tasks, Glue } {
+    let p = pool(k)
+    let got = std.sync.Shared.with(p) { p =>
+        let _ = p.idle.fetch_add(1, .SeqCst)
+        let got = soon<u64>(p.waiting) ?? 0
+        if got == 0 { got = match p.waiting.recv_timeout(10_000 * MS) { .Ok(task) => task, .Err(_) => 0 } }
+        let _ = p.idle.fetch_sub(1, .SeqCst)
+        // One that came just now saw this thread waiting.
+        if got == 0 { got = match p.waiting.try_recv() { .Ok(task) => task, .Err(_) => 0 } }
+        if got == 0 { let _ = p.threads.fetch_sub(1, .SeqCst) } else { enough(p, k) }
+        got
+    }
+    release_pool(move p)
+    got
+}
+/// What `task` needs to answer: its atoms are `k` with a place for errors.
+fn task_atoms(k: Atoms, at: u64) -> Atoms {
+    let own = k
+    own.task = at
+    own
+}
+fn task_answer(t: Task, at: u64, result: u64) needs { Env, Tasks } {
+    let how = if word(at + 8) != 0 { "raised" } else { "ok" }
+    let message = pair(t.out, Tasks.copy_term(t.out, t.mark), pair(t.out, atom(t.out, how), result))
+    let _ = Tasks.send(0, t.caller, t.out, message)
+}
+/// Whether the caller died while its call was in the queue.
+fn task_gone(t: Task) -> bool {
+    leased<std.sync.Channel<Answer>, bool>(t.answers, ANSWERS) { mut ch => ch.try_recv().is_ok() }
+}
+
+/// The end of a call: Elixir's answer, or none when its function raised.
+fn task_reply(env: u64, k: Atoms, argv: [u64]) -> u64 needs { Env, Tasks } {
+    let at: u64 = 0
+    if Tasks.get(env, argv[0], k.task_type, mut at) == 0 { return Env.raise(env, atom(env, "badarg")) }
+    let t = task_at(at)
+    tell(t, if argv.len() == 2 { .Value(Tasks.copy_term(t.answer, argv[1])) } else { .Gone })
+    k.a_ok
+}
+fn tell(t: Task, a: Answer) { leased<std.sync.Sink<Answer>, ()>(t.sink, SINK) { mut sink => { let _ = sink.send(a) } } }
+fn task_end(t: Task) needs { Tasks } {
+    Tasks.free_env(t.given)
+    Tasks.free_env(t.out)
+    Tasks.free_env(t.ask)
+    Tasks.free_env(t.answer)
+    if move std.hot.try_box_into_inner<std.sync.Sink<Answer>>(t.sink) is .Some(s) { std.sync.Sink.release(move s) }
+    if move std.hot.try_box_into_inner<std.sync.Channel<Answer>>(t.answers) is .Some(c) { std.sync.Channel.release(move c) }
+}
+
+// Calls from Blood into Elixir. Blood opens a call, builds the arguments in the environment it
+// gets, and reads the result from another one, until it closes the call.
+
+fn call_open(env: u64, k: Atoms) -> u64 needs { Env, Tasks } { task_at(k.task).ask }
+fn call_env(env: u64, k: Atoms) -> u64 needs { Env, Tasks } { task_at(k.task).answer }
+fn call_close(k: Atoms) needs { Env, Tasks } { Tasks.clear_env(task_at(k.task).answer) }
+/// Answers 0 if there is no value, and then the call traps.
+fn call(env: u64, k: Atoms, n: u32, args: u64) -> u64 needs { Env, Tasks, Glue } {
+    // A float that no term can hold.
+    if word(k.task) != 0 { return 0 }
+    let t = task_at(k.task)
+    let what: [u64; 3] = [atom(t.ask, "callback"), Env.make_int64(t.ask, n.to_i64()), args]
+    let message = pair(t.ask, Tasks.copy_term(t.ask, t.mark), Env.make_tuple(t.ask, what, 3))
+    let sent = Tasks.send(0, t.caller, t.ask, message)
+    Tasks.clear_env(t.ask)
+    if sent == 0 { return 0 }
+    // Only this thread uses the box, so it may keep it while it waits.
+    leased<std.sync.Channel<Answer>, u64>(t.answers, ANSWERS) { mut ch =>
+        if soon<Answer>(ch) is .Some(a) { return match a { .Value(v) => v, .Gone => 0 } }
+        while true {
+            // With nothing in the queue there is no hurry to look again.
+            match ch.recv_timeout(10 * MS) {
+                .Ok(.Value(v)) => return v
+                .Err(.Timeout) => stuck(k)
+                _ => return 0
+            }
+        }
+        0
+    }
+}

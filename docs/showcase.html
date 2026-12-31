@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Bloodier tour</title>
+<meta name="description" content="All that Bloodier does, with code and real output: NIFs, sandboxed ports, whole programs and cluster nodes.">
+<link rel="canonical" href="https://filipecabaco.github.io/bloodier/showcase.html">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Bloodier">
+<meta property="og:title" content="Bloodier: the tour">
+<meta property="og:description" content="All that Bloodier does, with code and real output: NIFs, sandboxed ports, whole programs and cluster nodes.">
+<meta property="og:url" content="https://filipecabaco.github.io/bloodier/showcase.html">
+<meta property="og:image" content="https://filipecabaco.github.io/bloodier/share.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Bloodier: run Blood from Elixir. An Elixir module with a Blood function inside, and a call to it in iex.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<nav><div><a href="./" aria-label="Bloodier, home"><img src="logo.svg" alt="">Bloodier</a><a href="./">Home</a><a href="showcase.html" aria-current="page">Tour</a><a href="https://github.com/filipecabaco/bloodier">GitHub</a></div></nav>
+<main>
+<header><div class="in top">
+<h1><span>The tour</span></h1>
+<p>what Bloodier does <mark>beyond a plain NIF</mark>, with whole modules and what they really print.<br>
+the first module, to try in the page, is on the <a href="./">home page</a>.</p>
+<p class="soft"><b class="y">unofficial and experimental.</b> an independent project, not made or endorsed by the Blood or Elixir teams.<br>Blood is early pre-alpha. do not use this in production.</p>
+</div></header>
+
+<section><div class="in">
+<h2>Native code that has to ask</h2>
+<div class="main">
+<div class="two">
+<div><p>A NIF can normally do anything your VM can. Blood functions state which system services they use, and Bloodier refuses to compile any you have not allowed.</p>
+<p>Hiding the access does not help. The tests try six ways around it, including granting host access from inside a function and routing through <code>main</code>. Blood's compiler rejects each one.</p>
+<p class="soft">This is a compile-time check that rests on Blood's compiler, which is pre-alpha. Use it to catch mistakes and surprises, not to run code from people you do not trust.</p></div>
+<div class="box"><pre>defmodule MyApp.Sneaky do
+  use Bloodier, otp_app: :my_app
+
+  ~B"""
+  pub fn slurp(path: str) -&gt; str needs { std.sys.Fs } {
+      std.sys.Fs.read_text(path) ?? ""
+  }
+  """
+end
+
+<b class="y">** (Bloodier.CompileError) lib/my_app/sneaky.ex:5:3:
+slurp needs std.sys.Fs, but this module does not
+allow it [not_allowed]
+  fix: add `allow: [:fs]` to `use Bloodier` if that
+  is intended</b></pre></div>
+</div></div></div></section>
+
+<section><div class="in full">
+<h2>In the VM, beside it, as a program, or as a node</h2>
+<div class="main">
+<div class="scroll"><table>
+<tr><th></th><th>A call costs</th><th>If the code crashes</th><th>Good for</th></tr>
+<tr><td>NIF, the default</td><td>about 0.03 µs</td><td>a trap raises; a stack overflow or a fault in C ends the VM</td><td>small, frequent calls to code you trust</td></tr>
+<tr><td><code>port: true</code></td><td>10 to 13 µs</td><td><b class="y">the caller gets an error</b></td><td>long-running work, C code, input you do not trust</td></tr>
+<tr><td><code>Bloodier.Program</code></td><td>starting a program</td><td><b class="y">you get its exit status</b></td><td>streams of any size, tools you already have</td></tr>
+<tr><td>A node, with <code>erl_dist</code></td><td>about 60 µs, same machine</td><td><b class="y">callers exit with <code>:noconnection</code></b></td><td>a service in Blood on a machine without Erlang</td></tr>
+</table></div>
+<div class="two" style="margin-top:28px">
+<div class="box"><pre>defmodule MyApp.Parser do
+  use Bloodier, otp_app: :my_app,
+    <b class="y">port: [size: 2, timeout: 200]</b>
+
+  ~B"""
+  pub fn sum(xs: [i64]) -&gt; i64 {
+      let total: i64 = 0
+      for x in xs { total += x }
+      total
+  }
+
+  // never ends
+  pub fn depth(xs: [i64], i: u64) -&gt; i64 {
+      xs[i % xs.len()] + depth(xs, i + 1)
+  }
+  """
+end
+
+# in your supervisor
+children = [MyApp.Parser]</pre></div>
+<div class="box"><pre># recursion without an end
+iex&gt; Parser.depth([0], 0)
+<b class="y">** (Bloodier.PortError) MyApp.Parser.depth/2 crashed (signal 11)
+  fix: look for recursion that goes too deep, or a fault in C code. Other calls are not affected</b>
+
+iex&gt; Parser.sum([1, 2, 3])
+<b class="y">6</b></pre></div>
+</div>
+<p style="margin-top:28px">A port runs the same code behind the same functions. The operating system blocks what <code>allow:</code> does not list, using seccomp and Landlock on Linux and Seatbelt on macOS, so even C code cannot open a file or a socket. If the sandbox cannot start, neither does the process. Answers are checked as well: a process that was taken over cannot hand Elixir a function or a forged struct, and is replaced if it tries.</p>
+<h3 style="margin-top:36px">A Blood program as a node of your cluster</h3>
+<div class="two" style="margin-top:16px">
+<div class="box"><pre>// words/src/main.blood
+namespace words
+
+fn count(text: str) -&gt; erl_dist.Term {
+    let seen: Map&lt;str, i64&gt; = Map.new()
+    for w in text.split(" ") {
+        seen.update_or_insert_str(w,
+            { =&gt; 1 }, { mut n =&gt; n += 1 })
+    }
+    let pairs: Vec&lt;(erl_dist.Term, erl_dist.Term)&gt; = []
+    for w in seen.keys_view() {
+        pairs.push((erl_dist.text(w),
+            .Int(seen.lookup(w) ?? 0)))
+    }
+    .Map(move pairs)
+}
+
+// the process :words of this node
+fn serve(node: erl_dist.Node)
+    fails { erl_dist.DistError, erl_dist.Stopped } {
+    let inbox = <b class="y">node.register("words")?</b>
+    defer node.unregister(move inbox,
+        erl_dist.atom("normal"))
+    while true {
+        match inbox.receive()? {
+            <b class="y">.Call { from, request } =&gt; node.reply(from,
+                count(request.as_text() ?? ""))</b>
+            _ =&gt; {}
+        }
+    }
+}
+
+pub fn main() -&gt; u8
+    fails { erl_dist.DistError, erl_dist.Stopped } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let node = try {
+            erl_dist.Node.start(erl_dist.Settings {
+                <b class="y">name: "words@10.0.0.7"
+                gossip: .Open</b>
+            })?
+        } catch { e =&gt; {
+            std.sys.Stdio.eprintln(e.message())
+            return 1
+        } }
+        defer node.close()
+        let _ = all { serve(node)?, node.serve() }
+        0
+    }
+}</pre></div>
+<div class="box"><pre># lib/my_app/application.ex
+defmodule MyApp.Application do
+  use Application
+
+  def start(_type, _args) do
+    topologies = [
+      blood: [strategy: <b class="y">Cluster.Strategy.Gossip</b>]
+    ]
+
+    children = [
+      {Cluster.Supervisor,
+       [topologies, [name: MyApp.Cluster]]}
+    ]
+
+    Supervisor.start_link(children,
+      strategy: :one_for_one)
+  end
+end
+
+# on the other machine, with no Erlang installed
+$ blood build words.main --release -o words
+$ RELEASE_COOKIE=.. ./words
+
+iex&gt; Node.list(:connected)
+<b class="y">[:"words@10.0.0.7"]</b>
+
+iex&gt; GenServer.call({:words, :"words@10.0.0.7"},
+...&gt;   "to be or not to be")
+<b class="y">%{"be" =&gt; 2, "not" =&gt; 1, "or" =&gt; 1, "to" =&gt; 2}</b></pre></div>
+</div>
+<p style="margin-top:28px">Here Blood is not inside your application but beside it, on a machine of its own. The program speaks Erlang's distribution protocol through <code>erl_dist</code>, a Blood package in this repository. <a href="https://hexdocs.pm/libcluster">libcluster</a> finds it by gossip, DNS or name, and from then on it is a node like the others: call, cast, send and monitor its processes, and it can do the same with yours. If it dies, your monitors fire. When it is back, it joins again.</p>
+<p>It can join <code>:pg</code> groups, so your code finds it without knowing its name. It is a hidden node, as Erlang's own nodes in C are; <code>visible: true</code> in its settings puts it in <code>Node.list()</code> too. It takes no part in <code>:global</code> or PubSub. The connection is not encrypted, and whoever has the cookie controls the cluster, so keep it on a network you trust. <a href="https://github.com/filipecabaco/bloodier/blob/main/guides/clusters.md">The guide</a> lists the strategies that were tested.</p>
+<h3 style="margin-top:36px">A port can keep what is slow to make</h3>
+<div class="two" style="margin-top:16px">
+<div class="box"><pre>defmodule MyApp.Dictionary do
+  use Bloodier, otp_app: :my_app,
+    allow: [:fs], port: [size: 4],
+    <b class="y">state: :Dictionary</b>
+
+  ~B"""
+  pub struct Dictionary {
+      lines: Map&lt;str, u64&gt;
+  }
+
+  pub fn load(path: str) -&gt; <b class="y">Dictionary</b>
+      needs { std.sys.Fs }
+      fails { std.sys.IoError, std.Malformed } {
+      let text = std.sys.Fs.read_text(path)?
+      let lines: Map&lt;str, u64&gt; = Map.new()
+      let n: u64 = 0
+      for word in text.split("\n") {
+          n += 1
+          lines.insert(word.clone(), n)
+      }
+      Dictionary { lines: move lines }
+  }
+
+  pub fn line(<b class="y">d: Dictionary</b>, word: str) -&gt; u64 {
+      d.lines.get_view(word) ?? 0
+  }
+  """
+end</pre></div>
+<div class="box"><pre># in your supervisor
+children = [
+  {Dictionary,
+   <b class="y">start: ["words.txt"]</b>,
+   files: [read: "words.txt"]}
+]
+
+# each process loads the file, once
+iex&gt; Dictionary.line("word777")
+<b class="y">777</b>
+
+# with a path that does not exist
+iex&gt; Dictionary.line("word777")
+<b class="y">** (Bloodier.PortError) MyApp.Dictionary.line/1 could not start its process: its state could not be made: {:io_error, %{path: "/none", kind: :not_found}}</b></pre></div>
+</div>
+<p style="margin-top:28px">Name a type in <code>state:</code>. The function that returns it runs when a process starts, and again if a crash or a timeout ends that process. With 200,000 words, the first answer came after 14 ms and the next after 0.04 ms. A function can also change the state, with one process, but a restart loses the changes.</p>
+<p style="margin-top:16px"><code>files:</code> narrows <code>allow: [:fs]</code> to the files and folders you name. The operating system refuses all others, to C code too. <code>max_reply:</code> stops a process that sends more than you expect, 64 MB by default, before the VM holds it.</p>
+<p style="margin-top:16px">Nothing waits forever: a call may run for a minute and wait for its turn for another, unless you say otherwise. When too many calls wait, more are refused. Lost processes are logged, and each call sends a <code>:telemetry</code> event.</p>
+<h3 style="margin-top:36px">A program can be anything with input and output</h3>
+<div class="two" style="margin-top:28px">
+<div class="box"><pre>defmodule MyApp.Sort do
+  use Bloodier.Program,
+    otp_app: :my_app,
+    path: "/usr/bin/sort"
+end
+
+iex&gt; Sort.run(["-n"],
+...&gt;   input: ["10\n", "9\n"])
+<b class="y">{"9\n10\n", 0}</b></pre></div>
+<div><p>A program can be Blood code with a <code>main</code>, or one that is already installed. It sees the end of its input, which plain ports cannot give it, and it reads and writes only as fast as the other side.</p><p>When the caller ends, so does the program and everything it started.</p></div>
+</div>
+</div></div></section>
+
+<section><div class="in">
+<h2>Blood can call Elixir</h2>
+<div class="main">
+<div class="two">
+<div class="box"><pre>defmodule MyApp.Rows do
+  use Bloodier, otp_app: :my_app
+
+  ~B"""
+  pub enum Stop { TooLong(u64) }
+
+  pub fn each_row(
+      text: str,
+      <b class="y">each: (u64, [str]) -&gt; bool</b>
+  ) -&gt; u64 fails { Stop } {
+      let sent: u64 = 0
+      for line in text.split("\n") {
+          if line.len() &gt; 1000 {
+              fail Stop.TooLong(sent + 1)
+          }
+          sent += 1
+          let row = line.split(",")
+          if !each(sent, row) { return sent }
+      }
+      sent
+  }
+  """
+end</pre></div>
+<div class="box"><pre>iex&gt; f = fn n, row -&gt;
+...&gt;   IO.inspect({self(), n, row})
+...&gt;   true
+...&gt; end
+iex&gt; Rows.each_row("a,b\nc", f)
+<b class="y">{#PID&lt;0.101.0&gt;, 1, ["a", "b"]}
+{#PID&lt;0.101.0&gt;, 2, ["c"]}
+{:ok, 2}</b>
+
+iex&gt; yes = fn _, _ -&gt; :yes end
+iex&gt; Rows.each_row("a,b", yes)
+<b class="y">** (Bloodier.ArgumentError) MyApp.Rows.each_row/2: argument 2 (each) returned a value that is not valid
+  expected: true or false
+  got: :yes</b></pre></div>
+</div>
+<p style="margin-top:28px">Pass a function where Blood asks for one. It runs in the process that made the call, so <code>self()</code> is yours. If it raises, the Blood code stops and you see your own exception. Each call back takes about 3 µs in a NIF and 9 µs in a port. The Blood side waits on a thread of its own, so it never holds up a scheduler.</p>
+</div></div></section>
+
+<section><div class="in">
+<h2>Errors an agent can act on</h2>
+<div class="main">
+<div class="box"><pre style="white-space:pre;overflow-wrap:normal">** (Bloodier.CompileError) 2 problems
+
+lib/my_app/text.ex:5:32: no method `.lenght` on `str` (in `size`) [dot_call]
+      pub fn size(s: str) -&gt; u64 { s.lenght() }
+                                   ^
+<b class="y">  fix: did you mean `.len`?</b>
+
+lib/my_app/text.ex:6:39: no method `.max` on `u64` (in `big`) [dot_call]
+      pub fn big(a: u64, b: u64) -&gt; u64 { a.max(b) }
+                                          ^
+<b class="y">  fix: call the function: `std.num.max&lt;T: std.Ord&gt;(move a: T, move b: T) -&gt; T`</b></pre></div>
+<div class="two" style="margin-top:28px">
+<div><p>All problems of one kind are listed at once, first syntax, then names and types. Each has the file, line and column in your <code>.ex</code> file, a stable code and usually a fix. Tools can read the same as data from <code>diagnostics</code>.</p></div>
+<div><p>At runtime, a wrong argument names the exact part that does not fit, such as <code>u.tags[1]</code>, what was expected and what came. Bloodier works that out only when someone reads the message, so valid calls pay nothing.</p></div>
+</div>
+<p style="margin-top:14px"><code>usage-rules.md</code> ships in the package and tells coding agents how to write fast, idiomatic Blood. The test suite compiles every example in it.</p>
+</div></div></section>
+
+<section><div class="in">
+<h2>Keep values in Blood between calls</h2>
+<div class="main">
+<div class="box"><pre>defmodule MyApp.Search do
+  use Bloodier, otp_app: :my_app,
+    deps: ["regex"], <b class="y">refs: ["regex.Matcher"]</b>
+
+  ~B"""
+  pub fn compile(pattern: str) -&gt; regex.Matcher fails { regex.Refused } {
+      regex.Matcher.compile(pattern, regex.CompileOptions {})?
+  }
+
+  pub fn count(m: regex.Matcher, text: [u8]) -&gt; u64 {
+      regex.find_all_bytes(m, text).len()
+  }
+  """
+end</pre></div>
+<div class="box" style="margin-top:16px"><pre>iex&gt; {:ok, users} = Search.compile("user[0-9]+")
+<b class="y">{:ok, #Reference&lt;0.758793848.664666116.150131&gt;}</b>
+
+iex&gt; Search.count(users, "user7 met user42")
+<b class="y">2</b>
+
+iex&gt; Search.count("user", "x")
+<b class="y">** (Bloodier.ArgumentError) MyApp.Search.count/2: argument 1 (m) is not valid
+  expected: a Matcher reference, made by this module since it was last compiled
+  got: "user"</b></pre></div>
+<div class="two" style="margin-top:28px">
+<div><p>Name a type in <code>refs:</code> and Elixir gets a reference to it, freed once no process holds it. In the benchmark, keeping a compiled regex took a one-line match from 6 µs to under 0.09 µs.</p></div>
+<div><p>There is no wrapper or lock to write. Any number of processes read at once: 18 of them made 27 million reads a second, in a test on 18 cores. If some function takes the type as <code>mut</code>, Bloodier adds the lock, and calls that lock several values cannot wait on each other forever.</p></div>
+</div>
+<div class="two" style="margin-top:28px">
+<div class="box"><pre>defmodule MyApp.Index do
+  use Bloodier, otp_app: :my_app,
+    <b class="y">refs: [:Words]</b>
+
+  ~B"""
+  pub struct Words { all: Map&lt;str, u64&gt; }
+
+  pub fn build(texts: [str]) -&gt; <b class="y">Vec&lt;Words&gt;</b> {
+      [Words { all: count(t) } for t in texts]
+  }
+
+  fn count(text: str) -&gt; Map&lt;str, u64&gt; {
+      let out: Map&lt;str, u64&gt; = Map.new()
+      for w in text.split(" ") {
+          out.update_or_insert_str(w,
+              { =&gt; 1 }, { mut n =&gt; n += 1 })
+      }
+      out
+  }
+
+  pub fn total(
+      docs: <b class="y">[bloodier.Ref&lt;Words&gt;]</b>, word: str
+  ) -&gt; u64 {
+      let n: u64 = 0
+      for d in docs {
+          n += d.with { w =&gt;
+              w.all.get_view(word) ?? 0
+          }
+      }
+      n
+  }
+  """
+end</pre></div>
+<div class="box"><pre>iex&gt; docs = Index.build([
+...&gt;   "to be or not to be", "let it be"])
+<b class="y">[#Reference&lt;0.162059086.136970245.246151&gt;,
+ #Reference&lt;0.162059086.136970245.246152&gt;]</b>
+
+iex&gt; Index.total(docs, "be")
+<b class="y">3</b></pre></div>
+</div>
+<p style="margin-top:28px">References also work inside lists, maps, structs and enums, both ways. One module held 262,144 of them at once in a test.</p>
+</div></div></section>
+
+<section><div class="in">
+<h2>What else is unusual here</h2>
+<div class="main">
+<div class="two">
+<div><h3>Runaway calls stop themselves</h3><p><code>max_steps:</code> gives each call a step budget. An endless loop raises an error, where most NIFs would hold a scheduler until you restart the VM. A NIF that can call itself and has no budget gets a warning, since recursion can overflow the stack.</p></div>
+<div><h3>Blood between Erlang and Blood</h3><p>The code that reads and builds terms, the program behind a port and the cluster protocol are written in Blood. C is left in two places: the launcher and the code that switches on the sandbox.</p></div>
+<div><h3>Edit in place with <code>mut</code></h3><p>A <code>mut data: [u8]</code> parameter hands Blood a fresh binary to edit, and Elixir gets it back. That is one copy in total, and the original stays as it was.</p></div>
+<div><h3>Read a list of strings without copying each</h3><p>Take <code>[view str]</code> and Blood gets views of one checked copy. In a test with 2,000 long strings, that took 30 µs, against 80 µs for <code>[str]</code>.</p></div>
+<div><h3>Loops on every core</h3><p><code>allow: [:threads]</code> turns on Blood's parallel loops. A test over a million numbers ran 9 to 11 times as fast on 18 cores.</p></div>
+<div><h3>Blood tests run in ExUnit</h3><p>Write <code>test "..."</code> blocks beside the native code. <code>use Bloodier.Test, module: MyApp.Stats</code> turns each into an ExUnit test.</p></div>
+<div><h3>Schedulers are looked after</h3><p>A function that uses files, network, processes or standard I/O runs on a dirty I/O scheduler unless you say otherwise. In dev and test, a function that holds a normal one too long is reported, with the fix.</p></div>
+<div><h3>Binaries locked to their source</h3><p>The manifest stores a hash of the Blood code. If the code changes, the old binary is never loaded; Bloodier warns and rebuilds.</p></div>
+<div><h3>One binary for many OTP releases</h3><p>Libraries declare NIF version 2.15, so you do not build one per release. The same Linux arm64 file ran on OTP 26 and 29.</p></div>
+<div><h3>A struct crosses in one step</h3><p>Each struct, tuple and enum gets a Blood function of its own that moves all its fields at once. Returning 10,000 structs of two integers took about 0.55 ms.</p></div>
+<div><h3>Rebuilds only what changed</h3><p>After an edit, Blood's compiler needs about 0.27 seconds for a small module. Bloodier keeps its own compiled glue while the signatures stay the same, and all Blood tests of a module run in one start of Blood.</p></div>
+</div></div></div></section>
+
+<section><div class="in">
+<h2>Ship binaries, so users need no compiler</h2>
+<div class="main">
+<div class="two">
+<div class="box"><pre># every platform, from one Mac
+mix bloodier.package MyApp.Stats \
+  --targets all --formats tar_gz
+
+# or inside the Hex package
+mix bloodier.package MyApp.Stats \
+  --targets all --bundle</pre></div>
+<div class="box"><pre>defmodule MyApp.Stats do
+  use Bloodier,
+    otp_app: :my_app,
+    <b class="y">precompiled: [
+      base_url: "https://example.com/v1",
+      format: :tar_gz
+    ]</b>
+    # or, inside the package:
+    # precompiled: :bundled
+
+  ~B"""
+  pub fn sum(xs: [i64]) -&gt; i64 {
+      let total: i64 = 0
+      for x in xs { total += x }
+      total
+  }
+  """
+end</pre></div>
+</div>
+<div class="two" style="margin-top:36px">
+<div><h3>Formats</h3><table>
+<tr><td><code>tar_gz</code></td><td>Compressed library to download. The default.</td></tr>
+<tr><td><code>so</code></td><td>The bare library.</td></tr>
+<tr><td><code>static</code></td><td>An archive to link into a custom Erlang VM. Smoke tested on macOS; Linux needs <code>llvm-objcopy</code>.</td></tr>
+</table></div>
+<div><h3>Platforms</h3><table>
+<tr><td>macOS arm64</td><td>OTP 29, full test suite</td></tr>
+<tr><td>Linux arm64, glibc</td><td>OTP 26, 29, full test suite</td></tr>
+<tr><td>Linux arm64, musl</td><td>OTP 29 on Alpine, smoke test</td></tr>
+<tr><td>Linux x86-64, glibc</td><td>OTP 26, 29, full test suite</td></tr>
+<tr><td>Linux x86-64, musl</td><td>under emulation, smoke test and port sandbox test</td></tr>
+</table></div>
+</div></div></div></section>
+
+<section><div class="in">
+<h2>Or keep a full Blood project</h2>
+<div class="main">
+<div class="two">
+<div><p>For larger code, point <code>crate:</code> at a Blood package, as you would with Rustler. Its public root functions become Elixir functions, and everything on this page still applies.</p>
+<p>A crate that links C code must be let in with <code>allow: [:ffi]</code>, because Blood cannot check C.</p></div>
+<div class="box"><pre>defmodule MyApp.Search do
+  use Bloodier,
+    otp_app: :my_app,
+    crate: "native/search",
+    allow: [:fs]
+end</pre></div>
+</div>
+<h3 style="margin-top:36px">How values convert</h3>
+<table>
+<tr><th>Blood</th><th>Elixir</th></tr>
+<tr><td><code>i8</code> to <code>u64</code>, <code>f32</code>, <code>f64</code>, <code>bool</code></td><td>integer (range checked), float, boolean</td></tr>
+<tr><td><code>str</code>, <code>[u8]</code>, <code>Vec&lt;u8&gt;</code></td><td>binary</td></tr>
+<tr><td><code>[T]</code>, <code>Vec&lt;T&gt;</code>, <code>Map&lt;K, V&gt;</code>, <code>(A, B)</code></td><td>list, map, tuple</td></tr>
+<tr><td><code>Option&lt;T&gt;</code></td><td>the value or <code>nil</code></td></tr>
+<tr><td>struct</td><td>map with atom keys, or your own struct with <code>structs:</code></td></tr>
+<tr><td>a type listed in <code>refs:</code></td><td><code>reference()</code></td></tr>
+<tr><td><code>(A, B) -&gt; C</code>, as a parameter</td><td>a function of two arguments</td></tr>
+<tr><td>enum</td><td><code>:dot</code>, <code>{:circle, 1.5}</code>, <code>{:rect, %{w: 2, h: 3}}</code></td></tr>
+<tr><td><code>fails { E }</code></td><td><code>{:ok, value}</code> or <code>{:error, reason}</code></td></tr>
+</table>
+</div></div></section>
+
+<section id="speed"><div class="in">
+<h2>Against Rustler: faster in nine of seventeen tests</h2>
+<div class="main">
+<p>The same functions, each written for speed, median of 15 rounds. Each number is Bloodier's time divided by Rustler's, and the line marks Rustler. Shorter is faster.</p>
+<div id="bars"></div>
+<p class="soft" style="margin-top:16px">Apple Silicon Mac, OTP 29, Blood 0.0.28, Rustler crate 0.37.4, generic CPU target, integer overflow checks on in both. Run it yourself from <code>bench/</code>.</p>
+<p>Where it loses: the last search is slow inside Blood's regex engine, which struggles when a pattern opens with a digit range. Put a space in front of that pattern and Blood takes about half of Rust's time. Upcasing copies the binary and then edits it, where Rust does both in one pass. The sum has to add floats in order in both languages, and the two loops differ by less than a nanosecond a step.</p>
+<p>With many readers the gap grows. When 18 processes looked up words in one kept table, Bloodier took 0.7 of Rustler's time.</p>
+<div class="scroll"><table style="margin-top:28px">
+<tr><th></th><th>Bloodier</th><th>Rustler</th></tr>
+<tr><td>Code inside the Elixir module</td><td><b class="y">Yes</b></td><td>No, a separate crate</td></tr>
+<tr><td>Elixir stubs, docs and specs</td><td><b class="y">Generated</b></td><td>Stubs written by hand</td></tr>
+<tr><td>File and network access must be allowed</td><td><b class="y">Yes, at compile time</b></td><td>No</td></tr>
+<tr><td>Stops an endless loop</td><td><b class="y">Yes, with a step budget</b></td><td>No</td></tr>
+<tr><td>A bad index or an overflow</td><td>Raises, the VM lives</td><td>Raises, the VM lives</td></tr>
+<tr><td>A stack overflow</td><td>Ends the VM, unless <code>max_steps:</code> or a port stops it</td><td>Ends the VM</td></tr>
+<tr><td>Whole programs that join an Erlang cluster</td><td><b class="y">Yes, with <code>erl_dist</code></b></td><td>Not part of it</td></tr>
+<tr><td>Runs outside the VM, sandboxed</td><td><b class="y">Yes, with <code>port: true</code></b></td><td>No</td></tr>
+<tr><td>Long-lived native state, made again after a crash</td><td><b class="y">Yes, with <code>state:</code></b></td><td>No, you write that part</td></tr>
+<tr><td>Native code calls Elixir functions</td><td><b class="y">Yes, and waits for the result</b></td><td>No, it can send messages</td></tr>
+<tr><td>Native tests in ExUnit</td><td><b class="y">Built in</b></td><td>Run <code>cargo test</code> separately</td></tr>
+<tr><td>Precompiled binaries</td><td>Built in, 5 platforms</td><td><code>rustler_precompiled</code>, more platforms and Windows</td></tr>
+<tr><td>Rebuild after a small edit</td><td>1.0 s, of which Mix takes 0.4 s</td><td><b class="y">0.9 s</b></td></tr>
+<tr><td>Library size for these functions</td><td>2.8 MB, in two libraries</td><td><b class="y">2.3 MB</b></td></tr>
+<tr><td>References to native values</td><td>Yes, anywhere in a value, with locks added for you</td><td>Yes, anywhere in a value, with locks you write</td></tr>
+<tr><td>Zero-copy binaries</td><td>Arguments yes, results take one copy</td><td><b class="y">Both ways</b></td></tr>
+<tr><td>Kept value after a crash while changing it</td><td>Lost; later calls raise</td><td>Your choice, <code>Mutex</code> poisoning can be cleared</td></tr>
+<tr><td>Memory after a crash in native code</td><td>That call's memory leaks, except in a port</td><td><b class="y">Panics unwind and free it</b></td></tr>
+<tr><td>Maturity</td><td>New, on a pre-alpha language</td><td><b class="y">Years in production, crates.io</b></td></tr>
+</table></div>
+<p style="margin-top:24px"><b class="y">And Zigler?</b> It also puts native code inside the Elixir module and generates the functions and specs. Zig lets you work closer to the machine and can check for leaks, but its compiler does not rule out memory errors. Zigler has no access control and no sandboxed processes.</p>
+<p>Choose Rustler for production today. Bloodier makes sense for experiments, small inline functions, and native code whose access you want limited.</p>
+</div></div></section>
+
+<section><div class="in">
+<h2>Not there yet</h2>
+<div class="main">
+<div class="two">
+<p>Windows and Intel Macs, returning a binary without a copy, precompiled programs, and a sandbox for programs.</p>
+<p>A NIF shares the VM's memory, so it cannot have a sandbox: run C code and hostile input in a port. For code that someone hostile wrote, put a container or virtual machine around the port too. In a NIF, a trap also leaks the memory its call owned, and a stack overflow kills the VM. Blood itself is pre-alpha; this was built and tested with 0.0.28.</p>
+</div></div></div></section>
+
+</main>
+<footer><div class="in"><p>MIT licence. An independent project, not affiliated with Blood, Elixir or Rustler. Their names belong to their owners.</p></div></footer>
+<script>
+{
+const $=i=>document.getElementById(i);
+$('bars').innerHTML=[['Count 20,000 words',0.68],['Regex ERROR|WARN, 4.5 MB log',0.59],['Add two integers',0.72],['Compile a regex, match one line',0.73],['Regex ERROR',0.72],['Scale 10,000 maps',0.88],['Split text into 20,000 strings',0.89],['Kept regex, match one line',0.91],['Look up a word in a kept table',1.00],['Regex for email addresses',0.90],['Xor a 1 MB binary',1.00],['Join 20,000 strings',1.09],['Add to a kept counter',1.01],['Compute (Collatz to 100,000)',1.15],['Sum a list of 100,000 floats',1.07],['Upcase a 1 MB binary',1.27],['Regex [5-9][0-9][0-9]ms',5.26]].sort((a,b)=>a[1]-b[1]).map(([n,x])=>`<div class="row"><span>${n}</span><b>${x.toFixed(2)}×</b><div class="track"><div style="width:${x*18}%"></div></div></div>`).join('');
+}
+</script>
+</body>
+</html>

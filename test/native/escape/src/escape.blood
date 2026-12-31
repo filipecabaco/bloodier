@@ -1,0 +1,49 @@
+namespace escape
+
+extern service Esc {
+    fn open(path: [u8], write: i32) -> i32 = "esc_open"
+    fn connect() -> i32 = "esc_connect"
+    fn spawn() -> i32 = "esc_spawn"
+    fn kill(pid: i32) -> i32 = "esc_kill"
+    fn aim(pid: i32) -> i32 = "esc_aim"
+    fn unix(path: [u8]) -> i32 = "esc_unix"
+    fn change(path: [u8]) -> i32 = "esc_change"
+    fn name() -> i32 = "esc_name"
+    fn env() -> i32 = "esc_env"
+    fn crash() -> i32 = "esc_crash"
+    fn hang() -> i32 = "esc_hang"
+    fn hoard() -> i32 = "esc_hoard"
+    fn pid() -> i32 = "esc_pid"
+    fn quit(status: i32) -> i32 = "esc_quit"
+    fn early(what: i32) -> i32 = "esc_early"
+    fn deaf() -> i32 = "esc_deaf"
+    fn empty(path: [u8]) -> i32 = "esc_empty"
+    fn remode(path: [u8]) -> i32 = "esc_remode"
+    fn peek(pid: i32) -> i32 = "esc_peek"
+    fn become() -> i32 = "esc_become"
+    fn escape() -> i32 = "esc_escape"
+}
+
+pub fn open(path: [u8], write: i32) -> i32 needs { Esc } { Esc.open(path, write) }
+pub fn connect() -> i32 needs { Esc } { Esc.connect() }
+pub fn spawn() -> i32 needs { Esc } { Esc.spawn() }
+pub fn kill(pid: i32) -> i32 needs { Esc } { Esc.kill(pid) }
+pub fn aim(pid: i32) -> i32 needs { Esc } { Esc.aim(pid) }
+pub fn unix(path: [u8]) -> i32 needs { Esc } { Esc.unix(path) }
+pub fn change(path: [u8]) -> i32 needs { Esc } { Esc.change(path) }
+pub fn name() -> i32 needs { Esc } { Esc.name() }
+pub fn env() -> i32 needs { Esc } { Esc.env() }
+pub fn crash() -> i32 needs { Esc } { Esc.crash() }
+pub fn hang() -> i32 needs { Esc } { Esc.hang() }
+pub fn hoard() -> i32 needs { Esc } { Esc.hoard() }
+pub fn pid() -> i32 needs { Esc } { Esc.pid() }
+pub fn quit(status: i32) -> i32 needs { Esc } { Esc.quit(status) }
+pub fn early(what: i32) -> i32 needs { Esc } { Esc.early(what) }
+pub fn deaf() -> i32 needs { Esc } { Esc.deaf() }
+pub fn empty(path: [u8]) -> i32 needs { Esc } { Esc.empty(path) }
+pub fn remode(path: [u8]) -> i32 needs { Esc } { Esc.remode(path) }
+pub fn peek(pid: i32) -> i32 needs { Esc } { Esc.peek(pid) }
+pub fn become() -> i32 needs { Esc } { Esc.become() }
+pub fn escape() -> i32 needs { Esc } { Esc.escape() }
+pub fn deep(n: u64) -> u64 { if n == 0 { 0 } else { 1 + deep(n - 1) } }
+pub fn at(xs: [u64], i: u64) -> u64 { xs[i] }

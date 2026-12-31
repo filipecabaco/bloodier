@@ -1,0 +1,10 @@
+namespace stats
+
+/// The largest value, or nil for an empty list.
+pub fn max(xs: [i64]) -> Option<i64> {
+    let best: Option<i64> = .None
+    for x in xs { best = .Some(stats.pick.larger(x, best ?? x)) }
+    best
+}
+
+test "max of three" { assert max([1, 9, 3]) == .Some(9) }

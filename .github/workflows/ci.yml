@@ -1,0 +1,49 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  MIX_ENV: test
+  BLOOD_VERSION: 0.0.28
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, elixir: "1.18", otp: "26"}
+          - {os: ubuntu-24.04, elixir: "1.20", otp: "29"}
+          - {os: ubuntu-24.04-arm, elixir: "1.20", otp: "29"}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
+      - name: Install Clang and Blood
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          case "$(uname -m)" in x86_64) host=linux-x86_64;; *) host=linux-arm64;; esac
+          file="blood-$BLOOD_VERSION-$host.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION"
+          mkdir -p "$HOME/.blood/bin" && cd "$RUNNER_TEMP"
+          curl -fsSLO "$url/$file" && curl -fsSLO "$url/SHA256SUMS.txt"
+          grep "  $file\$" SHA256SUMS.txt | sha256sum -c -
+          tar -xzf "$file" -C "$HOME/.blood/bin"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood
+          key: blood-${{ env.BLOOD_VERSION }}-${{ matrix.os }}
+      - run: mix deps.get
+      - run: mix format --check-formatted
+      - run: mix compile --warnings-as-errors
+      # One case for each core, since many of them start a compiler. Twice that is the default.
+      - run: mix test --cover --max-cases 4

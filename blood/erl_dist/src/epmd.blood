@@ -1,0 +1,144 @@
+namespace erl_dist
+// epmd knows on which port each node of a machine listens. It comes with Erlang, so where there
+// is none, the node answers in its place.
+
+const WORKERS: u64 = 16
+/// Each node that registers here holds one worker, and some must be left to answer questions.
+const MOST_NAMES: u64 = WORKERS - 3
+
+/// Asks the epmd of `host`, which listens on `at`, for the port of a node.
+pub fn epmd_port(at: u16, short: str, host: str) -> u16 needs { std.sys.Net, std.sys.Dns } fails { DistError } {
+    let fd = open(host, at)?
+    defer std.sys.Net.close_quiet(move fd)
+    let ask: Vec<u8> = [122]
+    for b in std.bytes.of_str(short) { ask.push(b) }
+    send_short(fd, ask)?
+    let answer = std.bytes.Bytes.new()
+    read_to(fd, mut answer, 2)?
+    if answer.byte(0) != 119 { fail .Protocol("epmd gave an answer of another kind") }
+    if answer.byte(1) != 0 { fail .UnknownNode("$short@$host") }
+    read_to(fd, mut answer, 4)?
+    (answer.byte(2).to_u16() << 8) | answer.byte(3).to_u16()
+}
+
+struct Entry { short: str, port: u16 }
+
+/// What a node says of itself: hidden, over TCP on IPv4, and only version 6 of the protocol.
+fn described(e: Entry) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(e.port)
+    out.push_byte(72)
+    out.push_byte(0)
+    out.push_u16_be(6)
+    out.push_u16_be(6)
+    out.push_u16_be(e.short.len().to_u16())
+    out.push_str(e.short)
+    out.push_u16_be(0)
+    out
+}
+
+/// Registers with the epmd of this machine, which forgets it when the connection closes.
+fn register(at: u16, me: Entry) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { DistError } {
+    let fd = open("127.0.0.1", at)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let ask = std.bytes.Bytes.new()
+    ask.push_byte(120)
+    ask.push_bytes(described(me).view_of())
+    send_short(fd, ask.view_of())?
+    let answer = std.bytes.Bytes.new()
+    read_to(fd, mut answer, 2)?
+    if answer.byte(1) != 0 { fail .Refused("epmd already has a node called ${me.short}") }
+    // A number for this run of the node, which we have made ourselves. Older versions send a shorter one.
+    read_to(fd, mut answer, if answer.byte(0) == 118 { 6 } else { 4 })?
+    move fd
+}
+
+/// Keeps this node known to epmd, whoever that is at the time.
+priv fn stay_known(at: u16, short: str, port: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    let me = Entry { short: short.clone(), port }
+    let said = ""
+    while true {
+        let why = try {
+            let fd = register(at, me)?
+            said = ""
+            // It says nothing more. This ends when epmd does.
+            let rest = std.bytes.Bytes.new()
+            let _ = try { std.sys.Net.recv_upto(fd, mut rest, 1)? } catch { std.sys.IoError { .. } => 0 }
+            std.sys.Net.close_quiet(move fd)
+            ""
+        } catch { DistError.Io(_) => serve_names(at, me), e => "$e" }
+        if why != "" && why != said {
+            std.sys.Stdio.eprintln("node: epmd does not know $short: $why. Trying again")
+            said = why.clone()
+        }
+        try { std.tasks.sleep(std.time.seconds(1))? } catch { std.tasks.Cancelled => return }
+    }
+}
+
+/// Answers in place of epmd until the program ends. Returns at once if the port is taken.
+fn serve_names(at: u16, me: Entry) -> str needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    let door = try { std.sys.Net.listen(std.sys.SocketAddr.unspecified(at), std.sys.ListenOptions {})? } catch { e => return "${e.kind} on port $at" }
+    let names = std.sync.Mutex.new<Vec<Entry>>([Entry { short: me.short.clone(), port: me.port }])
+    std.tasks.for_n_unordered(WORKERS, WORKERS, { _ =>
+        while true {
+            match try std.sys.Net.accept(door) {
+                .Ok(fd) => {
+                    // Whoever hangs up early has lost interest.
+                    try { answer(fd, at, names)? } catch { _ => {} }
+                    std.sys.Net.close_quiet(move fd)
+                }
+                .Err(_) => try { std.tasks.sleep(std.time.seconds(1))? } catch { std.tasks.Cancelled => return }
+            }
+        }
+    })
+    std.sys.Net.close_quiet(move door)
+    let _ = std.sync.Mutex.into_inner(move names)
+    ""
+}
+fn answer(fd: std.os.Fd, own: u16, names: std.sync.Mutex<Vec<Entry>>) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { DistError } {
+    let ask = try { with_timeout(std.time.seconds(5)) { read_short(fd)? } } catch { std.tasks.Timeout => fail .Timeout, _ => ? }
+    if ask.len() == 0 { return }
+    let out = std.bytes.Bytes.new()
+    match ask[0] {
+        122 => {
+            let short = std.text.from_utf8_lossy(ask[1..ask.len()])
+            let found = names.with { mut all =>
+                let at = all.find_index({ e => e.short == short })
+                if at is .Some(i) { Option.Some(Entry { short: all[i].short.clone(), port: all[i].port }) } else { Option.None }
+            }
+            out.push_byte(119)
+            match found {
+                .Some(e) => { out.push_byte(0); out.push_bytes(described(e).view_of()) }
+                .None => out.push_byte(1)
+            }
+            write(fd, out.view_of())?
+        }
+        110 => {
+            out.push_u32_be(own.to_u32())
+            names.with { mut all => for e in all { out.push_str("name ${e.short} at port ${e.port}\n") } }
+            write(fd, out.view_of())?
+        }
+        120 => {
+            if ask.len() < 13 { return }
+            let n = (ask[9].to_u64() << 8) | ask[10].to_u64()
+            if 11 + n > ask.len() { return }
+            let short = std.text.from_utf8_lossy(ask[11..11 + n])
+            let port = (ask[1].to_u16() << 8) | ask[2].to_u16()
+            let taken = names.with { mut all =>
+                let no = all.len() >= MOST_NAMES || all.any({ e => e.short == short })
+                if !no { all.push(Entry { short: short.clone(), port }) }
+                no
+            }
+            out.push_byte(118)
+            out.push_byte(if taken { 1 } else { 0 })
+            out.push_u32_be(random()? | 1)
+            try { write(fd, out.view_of())? } catch { _ => {} }
+            if taken { return }
+            // It is known for as long as it holds the connection.
+            let rest = std.bytes.Bytes.new()
+            let _ = try { std.sys.Net.recv_upto(fd, mut rest, 1)? } catch { std.sys.IoError { .. } => 0 }
+            names.with { mut all => all.retain({ e => e.short != short }) }
+        }
+        _ => {}
+    }
+}

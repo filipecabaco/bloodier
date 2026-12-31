@@ -1,0 +1,297 @@
+namespace erl_dist
+// Process groups, as Erlang's `:pg` has them. A scope of ours and those of the same name on other
+// nodes tell each other who is in which group.
+//
+// OTP 26 to 28 speak one form of this and OTP 29 another. A scope that gets a message it does not
+// know may crash, so each gets only what it understands. `speaks` is 0 for the first form.
+
+const OUR_FORM: i64 = 1
+
+struct Group { name: Term, pids: Vec<Term> }
+/// A scope on another node.
+struct Far { peer: u64, pid: Term, watch: Ref, speaks: i64, groups: Vec<Group> }
+/// A mailbox that hears of changes, in one group or in all.
+struct Listener { reference: Ref, slot: u32, group: Option<Term> }
+struct Scope { name: str, slot: u32, pid: Pid, ours: Vec<Group>, far: Vec<Far>, listeners: Vec<Listener> }
+
+/// Takes part in the scope `name`, as `:pg.start_link/1` does. Elixir's default scope is `pg`.
+/// It ends with the node.
+pub fn Node.start_scope(n: Node, name: str) fails { DistError } {
+    let Mailbox { id, pid, mail } = n.register(name)?
+    // What comes to a scope is handled at once, so nothing waits here.
+    mail.close()
+    std.sync.Channel.release(move mail)
+    n.scopes.with { mut all => all.push(Scope { name: name.clone(), slot: id, pid: pid.clone(), ours: [], far: [], listeners: [] }) }
+    n.has_scopes.store(true, .Release)
+    n.discover()
+}
+/// Puts a process of this node in a group, as `:pg.join/3` does. It leaves when its mailbox is closed.
+/// A process that joins twice is in the group twice.
+pub fn Node.join(n: Node, scope: str, group: Term, m: Mailbox) fails { DistError } {
+    n.change(scope, group, [m.pid()], [])?
+}
+/// Takes it out again, once. Nothing happens if it is not in the group.
+pub fn Node.leave(n: Node, scope: str, group: Term, m: Mailbox) fails { DistError } {
+    n.change(scope, group, [], [m.pid()])?
+}
+/// The processes in a group, on this node and on all that are connected, as `:pg.get_members/2` returns them.
+pub fn Node.members(n: Node, scope: str, group: Term) -> Vec<Process> fails { DistError } {
+    n.scopes.with { mut all => processes(everyone(all[place(all, scope)?], group)) }
+}
+/// Those of them on this node, as `:pg.get_local_members/2` returns them.
+pub fn Node.local_members(n: Node, scope: str, group: Term) -> Vec<Process> fails { DistError } {
+    n.scopes.with { mut all => processes(in_group(all[place(all, scope)?].ours, group)) }
+}
+/// The groups that have members, as `:pg.which_groups/1` returns them.
+pub fn Node.groups(n: Node, scope: str) -> Vec<Term> fails { DistError } { n.scopes.with { mut all => names(all[place(all, scope)?]) } }
+/// The groups that have members on this node, as `:pg.which_local_groups/1` returns them.
+pub fn Node.local_groups(n: Node, scope: str) -> Vec<Term> fails { DistError } {
+    n.scopes.with { mut all => all[place(all, scope)?].ours.map({ g => g.name.clone() }) }
+}
+
+/// Watches a group, as `:pg.monitor/2` does. Returns who is in it now. From then on the mailbox gets a `.Joined`
+/// or `.Left` with this reference for each change, until [[Node.demonitor_group]] or until it is closed.
+pub fn Node.monitor_group(n: Node, m: Mailbox, scope: str, group: Term) -> (Ref, Vec<Process>) fails { DistError } {
+    let reference = n.listen(m, scope, .Some(group.clone()))?
+    (reference.0.clone(), processes(if reference.1.len() > 0 { reference.1[0].pids } else { [] }))
+}
+/// Watches all groups of a scope, as `:pg.monitor_scope/1` does. Returns each group with its members.
+pub fn Node.monitor_scope(n: Node, m: Mailbox, scope: str) -> (Ref, Vec<(Term, Vec<Process>)>) fails { DistError } {
+    let now = n.listen(m, scope, .None)?
+    (now.0.clone(), now.1.map({ g => (g.name.clone(), processes(g.pids)) }))
+}
+/// Ends [[Node.monitor_group]] or [[Node.monitor_scope]]. Says whether there was such a monitor.
+pub fn Node.demonitor_group(n: Node, scope: str, reference: Ref) -> bool fails { DistError } {
+    n.scopes.with { mut all =>
+        let at = place(all, scope)?
+        let before = all[at].listeners.len()
+        all[at].listeners.retain({ l => l.reference != reference })
+        all[at].listeners.len() < before
+    }
+}
+/// Nothing can change between what this returns and the first message.
+fn Node.listen(n: Node, m: Mailbox, scope: str, group: Option<Term>) -> (Ref, Vec<Group>) fails { DistError } {
+    let reference = n.reference()
+    n.scopes.with { mut all =>
+        let at = place(all, scope)?
+        all[at].listeners.push(Listener { reference: reference.clone(), slot: m.id, group: group.clone() })
+        let watched = names(all[at])
+        if group is .Some(g) { watched = [g.clone()] }
+        let now: Vec<Group> = []
+        for g in watched { now.push(Group { name: g.clone(), pids: everyone(all[at], g) }) }
+        (reference.clone(), move now)
+    }
+}
+fn place(all: Vec<Scope>, name: str) -> u64 fails { DistError } {
+    all.find_index({ s => s.name == name }) ?? fail DistError.Refused("this node is not in the scope $name: call start_scope first")
+}
+fn everyone(s: Scope, group: Term) -> Vec<Term> {
+    let pids = in_group(s.ours, group)
+    for f in s.far { for p in in_group(f.groups, group) { pids.push(p.clone()) } }
+    pids
+}
+fn names(s: Scope) -> Vec<Term> {
+    let out = s.ours.map({ g => g.name.clone() })
+    for f in s.far { for g in f.groups { if !out.contains(g.name) { out.push(g.name.clone()) } } }
+    out
+}
+fn processes(pids: Vec<Term>) -> Vec<Process> {
+    let out: Vec<Process> = []
+    for p in pids { if Process.of(p) is .Some(x) { out.push(x.clone()) } }
+    out
+}
+fn in_group(groups: Vec<Group>, group: Term) -> Vec<Term> {
+    for g in groups { if g.name == group { return g.pids.clone() } }
+    []
+}
+/// Adds and removes members. A group without any is gone.
+fn edit(mut groups: Vec<Group>, group: Term, add: Vec<Term>, remove: Vec<Term>) {
+    let now = in_group(groups, group)
+    for p in add { now.push(p.clone()) }
+    for p in remove { if now.find_index({ x => x == p }) is .Some(i) { let _ = now.try_remove(i) } }
+    groups.retain({ g => g.name != group })
+    if now.len() > 0 { groups.push(Group { name: group.clone(), pids: move now }) }
+}
+
+/// What is in `a` and not in `b`. One that is twice in `a` and once in `b` is left once.
+fn without(a: Vec<Term>, b: Vec<Term>) -> Vec<Term> {
+    let out = a.clone()
+    for p in b { if out.find_index({ x => x == p }) is .Some(i) { let _ = out.try_remove(i) } }
+    out
+}
+fn Node.announce(n: Node, s: Scope, group: Term, add: Vec<Term>, remove: Vec<Term>) {
+    for l in s.listeners { if (if l.group is .Some(g) { g == group } else { true }) { n.desk.with { mut d =>
+        if add.len() > 0 { tell_slot(d, l.slot, .Joined { reference: l.reference.clone(), group: group.clone(), processes: processes(add) }) }
+        if remove.len() > 0 { tell_slot(d, l.slot, .Left { reference: l.reference.clone(), group: group.clone(), processes: processes(remove) }) }
+    } } }
+}
+/// Changes what we know of a scope elsewhere.
+fn Node.edit_far(n: Node, mut s: Scope, i: u64, group: Term, add: Vec<Term>, remove: Vec<Term>) {
+    let before = in_group(s.far[i].groups, group)
+    edit(mut s.far[i].groups, group, add, remove)
+    let after = in_group(s.far[i].groups, group)
+    n.announce(s, group, without(after, before), without(before, after))
+}
+fn Node.replace_far(n: Node, mut s: Scope, i: u64, groups: Vec<Group>) {
+    for g in s.far[i].groups.clone() { if !groups.any({ x => x.name == g.name }) { n.edit_far(mut s, i, g.name, [], g.pids) } }
+    for g in groups {
+        let now = in_group(s.far[i].groups, g.name)
+        n.edit_far(mut s, i, g.name, without(g.pids, now), without(now, g.pids))
+    }
+}
+/// Forgets a scope elsewhere, and all its members.
+fn Node.forget(n: Node, mut s: Scope, i: u64) {
+    n.replace_far(mut s, i, [])
+    let _ = s.far.try_remove(i)
+}
+
+// Messages to others go out while the scopes are locked, so that they arrive in the order of the changes.
+
+fn Node.change(n: Node, scope: str, group: Term, add: Vec<Term>, remove: Vec<Term>) fails { DistError } {
+    n.scopes.with { mut all =>
+        let at = place(all, scope)?
+        n.change_in(mut all[at], group, add, remove)
+    }
+}
+fn Node.change_in(n: Node, mut s: Scope, group: Term, add: Vec<Term>, remove: Vec<Term>) {
+    if remove.len() > 0 && !remove.all({ p => in_group(s.ours, group).contains(p) }) { return }
+    edit(mut s.ours, group, add, remove)
+    n.announce(s, group, add, remove)
+    let me = Term.Pid(s.pid.clone())
+    for f in s.far {
+        let message = if f.speaks > 0 { tuple([atom("update"), me.clone(), list([tuple([group.clone(), list(add.clone()), list(remove.clone())])])]) }
+            else if add.len() > 0 { tuple([atom("join"), me.clone(), group.clone(), list(add.clone())]) }
+            else { tuple([atom("leave"), me.clone(), list(remove.clone()), list([group.clone()])]) }
+        let _ = n.push(f.peer, message_to(n.me, f.pid, message))
+    }
+}
+/// Takes a process that has ended out of all its groups.
+fn Node.leave_all(n: Node, slot: u32, pid: Term) {
+    if !n.has_scopes.load(.Acquire) { return }
+    n.scopes.with { mut all => for i in 0..all.len() {
+        all[i].listeners.retain({ l => l.slot != slot })
+        let mine: Vec<Group> = []
+        for g in all[i].ours {
+            let gone = g.pids.filter({ p => p == pid })
+            if gone.len() > 0 { mine.push(Group { name: g.name.clone(), pids: move gone }) }
+        }
+        for g in mine { n.change_in(mut all[i], g.name, [], g.pids) }
+    } }
+}
+
+/// Looks for our scopes on the nodes where we know of none. Erlang does so when it sees a node come,
+/// but it does not see hidden ones, and a scope can also start later than its node.
+fn Node.discover(n: Node) {
+    if !n.has_scopes.load(.Acquire) { return }
+    n.scopes.with { mut all => for s in all {
+        let peers = n.desk.with { mut d => d.peers.map({ p => p.id }) }
+        for id in peers { if !s.far.any({ f => f.peer == id }) {
+            let _ = n.push(id, message_to(n.me, atom(s.name), hello(s)))
+        } }
+    } }
+}
+fn hello(s: Scope) -> Term { tuple([atom("discover"), .Pid(s.pid.clone()), .Int(OUR_FORM)]) }
+/// All that is in our groups.
+fn all_of(s: Scope, speaks: i64) -> Term {
+    let groups = s.ours.map({ g => (g.name.clone(), list(g.pids.clone())) })
+    let me = Term.Pid(s.pid.clone())
+    let body = if speaks > 0 { tuple([atom("local_data"), move me, .Int(OUR_FORM), .Map(move groups)]) }
+        else { tuple([atom("sync"), move me, list(groups.map({ g => tuple([g.0.clone(), g.1.clone()]) }))]) }
+    tuple([atom("$$gen_cast"), move body])
+}
+
+/// Forgets the scopes behind a connection that is gone.
+fn Node.lost(n: Node, peer: u64) {
+    if n.has_scopes.load(.Acquire) { n.scopes.with { mut all => for i in 0..all.len() {
+        while all[i].far.find_index({ f => f.peer == peer }) is .Some(at) { n.forget(mut all[i], at) }
+    } } }
+}
+/// Forgets a scope that has ended.
+fn Node.scope_ended(n: Node, watch: Ref) {
+    if n.has_scopes.load(.Acquire) { n.scopes.with { mut all => for i in 0..all.len() {
+        if all[i].far.find_index({ f => f.watch == watch }) is .Some(at) { n.forget(mut all[i], at) }
+    } } }
+}
+
+/// Handles a message if it is for a scope, and says whether it was.
+fn Node.for_scope(n: Node, peer: u64, to: Term, message: Term) -> bool {
+    if !n.has_scopes.load(.Acquire) { return false }
+    n.scopes.with { mut all =>
+        let at = all.find_index({ s => match to { .Atom(a) => a == s.name, .Pid(p) => p == s.pid, _ => false } })
+        if at is .Some(i) { n.hear(mut all[i], peer, message) }
+        at.is_some()
+    }
+}
+fn Node.hear(n: Node, mut s: Scope, peer: u64, message: Term) {
+    let body = if message.as_tuple(2) is .Some(m) { if m[0].is_atom("$$gen_cast") { m[1].clone() } else { message.clone() } } else { message.clone() }
+    let .Tuple(m) = body else { return }
+    if m.len() < 2 { return }
+    let .Atom(what) = m[0] else { return }
+    let .Pid(_) = m[1] else { return }
+    let known = s.far.find_index({ f => f.pid == m[1] })
+    match what {
+        "discover" => {
+            let speaks = if m.len() > 2 { m[2].as_int() ?? 0 } else { 0 }
+            if known is .Some(i) { s.far[i].speaks = speaks } else {
+                let _ = n.meet_scope(mut s, peer, m[1], speaks)
+                let _ = n.push(peer, message_to(n.me, m[1], hello(s)))
+            }
+            let _ = n.push(peer, message_to(n.me, m[1], all_of(s, speaks)))
+        }
+        "sync" | "local_data" => {
+            let newer = what == "local_data"
+            if m.len() != (if newer { 4 } else { 3 }) { return }
+            let speaks = if newer { m[2].as_int() ?? OUR_FORM } else { 0 }
+            let groups = groups_of(m[m.len() - 1])
+            let place = if known is .Some(i) { Option.Some(i) } else { n.meet_scope(mut s, peer, m[1], speaks) }
+            if place is .Some(i) {
+                s.far[i].speaks = speaks
+                n.replace_far(mut s, i, groups)
+            }
+        }
+        "join" => if known is .Some(i) { if m.len() == 4 { n.edit_far(mut s, i, m[2], pids_of(m[3]), []) } }
+        "leave" => if known is .Some(i) { if m.len() == 4 { if m[3] is .List(groups) {
+            for g in groups { n.edit_far(mut s, i, g, [], pids_of(m[2])) }
+        } } }
+        "update" => if known is .Some(i) { if m.len() == 3 { if m[2] is .List(changes) {
+            for c in changes { if c.as_tuple(3) is .Some(x) { n.edit_far(mut s, i, x[0], pids_of(x[1]), pids_of(x[2])) } }
+        } } }
+        _ => {}
+    }
+}
+/// Its place in `far`, unless the connection is gone.
+fn Node.meet_scope(n: Node, mut s: Scope, peer: u64, pid: Term, speaks: i64) -> Option<u64> {
+    let watch = n.reference()
+    if !n.watch(peer, s.slot, .Pid(s.pid.clone()), pid, watch) { return .None }
+    s.far.push(Far { peer, pid: pid.clone(), watch: move watch, speaks, groups: [] })
+    .Some(s.far.len() - 1)
+}
+fn pids_of(t: Term) -> Vec<Term> {
+    match t {
+        .Pid(_) => [t.clone()]
+        .List(items) => items.filter({ p => p is .Pid(_) })
+        _ => []
+    }
+}
+/// From `[{group, pids}]` or `%{group => pids}`.
+fn groups_of(t: Term) -> Vec<Group> {
+    let out: Vec<Group> = []
+    match t {
+        .Map(pairs) => for p in pairs { out.push(Group { name: p.0.clone(), pids: pids_of(p.1) }) }
+        .List(items) => for i in items { if i.as_tuple(2) is .Some(p) { out.push(Group { name: p[0].clone(), pids: pids_of(p[1]) }) } }
+        _ => {}
+    }
+    out
+}
+
+test "groups" {
+    let a = Term.Int(1)
+    let b = Term.Int(2)
+    let groups: Vec<Group> = []
+    edit(mut groups, atom("g"), [a.clone(), b.clone(), a.clone()], [])
+    edit(mut groups, atom("g"), [], [a.clone()])
+    assert in_group(groups, atom("g")) == [b.clone(), a.clone()]
+    edit(mut groups, atom("g"), [], [a.clone(), b.clone(), b.clone()])
+    assert groups.len() == 0
+    assert without([a.clone(), b.clone(), a.clone()], [a.clone()]) == [b.clone(), a.clone()]
+}

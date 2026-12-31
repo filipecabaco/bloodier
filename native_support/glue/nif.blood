@@ -1,0 +1,178 @@
+namespace bloodier_glue
+// What makes a NIF of the generated code: Erlang's own API, and the library's table.
+//
+// Erlang calls a `nif_N` from glue.blood. That one has no frame to catch traps, so it only does
+// what cannot trap, and calls `go_N`, which has one. A trap there makes it return 0, and
+// `stopped` turns that into an exception.
+//
+// Only old functions are used, so the library declares NIF 2.15 and one binary loads on OTP 24
+// and newer.
+
+shareable extern service Env {
+    fn get_int64(env: u64, t: u64, mut out: i64) -> i32 = "enif_get_long"
+    fn get_uint64(env: u64, t: u64, mut out: u64) -> i32 = "enif_get_ulong"
+    fn get_double(env: u64, t: u64, mut out: f64) -> i32 = "enif_get_double"
+    fn get_list_cell(env: u64, t: u64, mut head: u64, mut rest: u64) -> i32 = "enif_get_list_cell"
+    fn is_empty_list(env: u64, t: u64) -> i32 = "enif_is_empty_list"
+    fn is_map(env: u64, t: u64) -> i32 = "enif_is_map"
+    fn get_map_size(env: u64, t: u64, mut n: u64) -> i32 = "enif_get_map_size"
+    fn get_map_value(env: u64, t: u64, key: u64, mut value: u64) -> i32 = "enif_get_map_value"
+    fn make_int64(env: u64, v: i64) -> u64 = "enif_make_long"
+    fn make_uint64(env: u64, v: u64) -> u64 = "enif_make_ulong"
+    fn make_double(env: u64, v: f64) -> u64 = "enif_make_double"
+    fn make_atom(env: u64, name: [u8]) -> u64 = "enif_make_atom_len"
+    fn make_list(env: u64, els: [u64]) -> u64 = "enif_make_list_from_array"
+    fn make_tuple(env: u64, @ptr els: [u64], n: u32) -> u64 = "enif_make_tuple_from_array"
+    fn make_map(env: u64, @ptr keys: [u64], @ptr values: [u64], n: u64, mut out: u64) -> i32 = "enif_make_map_from_arrays"
+    fn make_new_map(env: u64) -> u64 = "enif_make_new_map"
+    fn make_map_put(env: u64, map: u64, key: u64, value: u64, mut out: u64) -> i32 = "enif_make_map_put"
+
+    // The rest is only for this file and tasks.blood.
+    fn inspect(env: u64, t: u64, mut b: Binary) -> i32 = "enif_inspect_binary"
+    fn new_binary(env: u64, n: u64, mut t: u64) -> u64 = "enif_make_new_binary"
+    fn get_tuple(env: u64, t: u64, mut n: i32, mut els: u64) -> i32 = "enif_get_tuple"
+    fn from_etf(env: u64, bytes: [u8], mut t: u64, opts: u32) -> u64 = "enif_binary_to_term"
+    fn pairs_first(env: u64, t: u64, mut it: Pairs, at: i32) -> i32 = "enif_map_iterator_create"
+    fn pairs_get(env: u64, mut it: Pairs, mut key: u64, mut value: u64) -> i32 = "enif_map_iterator_get_pair"
+    fn pairs_next(env: u64, mut it: Pairs) -> i32 = "enif_map_iterator_next"
+    fn pairs_end(env: u64, mut it: Pairs) -> () = "enif_map_iterator_destroy"
+    fn raise(env: u64, t: u64) -> u64 = "enif_raise_exception"
+    fn pending(env: u64, mut t: u64) -> i32 = "enif_has_pending_exception"
+    fn atoms(env: u64) -> u64 = "enif_priv_data"
+    fn thread_kind() -> i32 = "enif_thread_type"
+    fn again(env: u64, name: std.ffi.CStr, flags: i32, run: std.ffi.CFn<u64>, argc: i32, argv: u64) -> u64 = "enif_schedule_nif"
+    fn now(unit: i32) -> i64 = "enif_monotonic_time"
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn free(at: u64) -> () = "free"
+    fn keep(to: u64, k: Atoms, n: u64) -> u64 = "memcpy"
+    fn load(mut k: Atoms, from: u64, n: u64) -> u64 = "memcpy"
+    fn strlen(text: u64) -> u64 = "strlen"
+    fn copy(to: u64, from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_words(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn put_words(to: u64, @ptr from: [u64], n: u64) -> u64 = "memcpy"
+    fn error_text(fd: i32, @ptr text: [u8], n: u64) -> i64 = "write"
+    fn image(at: u64, mut found: Image) -> i32 = "dladdr"
+    fn open(path: u64, flags: i32) -> u64 = "dlopen"
+}
+@repr(C) @derive(Copy) pub struct Binary { size: u64, data: u64, owner: u64, spare0: u64, spare1: u64 }
+@repr(C) @derive(Copy) pub struct Pairs { map: u64, size: u64, at: u64, keys: u64, values: u64, spare0: u64, spare1: u64 }
+@repr(C) @derive(Copy) pub struct Image { path: u64, base: u64, name: u64, at: u64 }
+@repr(C) @derive(Copy) pub struct Entry {
+    major: i32, minor: i32, name: u64, count: i32, funcs: u64
+    load: std.ffi.CFn<u64>, reload: u64, upgrade: std.ffi.CFn<u64>, unload: u64
+    vm: u64, options: u32, resource_init_size: u64, min_erts: u64
+}
+@repr(C) @derive(Copy) pub struct Func { name: u64, arity: u32, run: std.ffi.CFn<u64>, flags: u32 }
+
+const DIRTY_CPU: i32 = 1
+
+fn no_binary() -> Binary { Binary { size: 0, data: 0, owner: 0, spare0: 0, spare1: 0 } }
+
+fn inspect(env: u64, t: u64, mut b: Binary) -> bool needs { Env } { Env.inspect(env, t, mut b) != 0 }
+fn copy_out(mut to: Vec<u8>, at: u64, b: Binary) needs { Env } { let _ = Env.copy_out(mut to[at..at + b.size], b.data, b.size) }
+fn copy_short(mut to: [u8], b: Binary) needs { Env } { let _ = Env.copy_out(mut to[0..b.size], b.data, b.size) }
+fn bytes_term(env: u64, bytes: [u8]) -> u64 needs { Env } {
+    let t: u64 = 0
+    let to = Env.new_binary(env, bytes.len(), mut t)
+    if bytes.len() > 0 { let _ = Env.copy_in(to, bytes, bytes.len()) }
+    t
+}
+fn etf_term(env: u64, bytes: [u8]) -> u64 needs { Env } {
+    let t: u64 = 0
+    assert Env.from_etf(env, bytes, mut t, 0) != 0
+    t
+}
+fn get_tuple(env: u64, t: u64, mut els: [u64]) -> bool needs { Env } {
+    let n: i32 = 0
+    let at: u64 = 0
+    if Env.get_tuple(env, t, mut n, mut at) == 0 || n.to_i64() != els.len().to_i64() { return false }
+    if els.len() > 0 { let _ = Env.copy_words(mut els, at, els.len() * 8) }
+    true
+}
+/// Keys and values, one after the other.
+fn get_pairs(env: u64, t: u64) -> Vec<u64> needs { Env } fails { BadTerm } {
+    let n: u64 = 0
+    if Env.get_map_size(env, t, mut n) == 0 { fail BadTerm {} }
+    let out = Vec.with_capacity<u64>(2 * n)
+    let it = Pairs { map: 0, size: 0, at: 0, keys: 0, values: 0, spare0: 0, spare1: 0 }
+    if Env.pairs_first(env, t, mut it, 1) == 0 { fail BadTerm {} }
+    let (key, value): (u64, u64) = (0, 0)
+    while Env.pairs_get(env, mut it, mut key, mut value) != 0 {
+        out.push(key)
+        out.push(value)
+        let _ = Env.pairs_next(env, mut it)
+    }
+    Env.pairs_end(env, mut it)
+    out
+}
+
+/// Erlang raises what is given here whatever the NIF then returns. A call that runs on a thread
+/// has nobody to raise it to, and sends it instead, see tasks.blood.
+fn throw(env: u64, k: Atoms, error: u64) -> u64 needs { Env } {
+    if k.task == 0 { return Env.raise(env, error) }
+    put_word(k.task + 8, 1)
+    error
+}
+fn note(env: u64, k: Atoms, what: i64) needs { Env } {
+    if k.task == 0 { let _ = Env.raise(env, Env.make_int64(env, what)) } else { put_word(k.task, what.to_u64()) }
+}
+fn noted(env: u64, k: Atoms) -> i64 needs { Env } {
+    if k.task != 0 { return word(k.task).to_i64() }
+    let (t, what): (u64, i64) = (0, 0)
+    if Env.pending(env, mut t) == 0 || Env.get_int64(env, t, mut what) == 0 { 0 } else { what }
+}
+fn word(at: u64) -> u64 needs { Env } {
+    let out: [u64; 1] = [0]
+    let _ = Env.copy_words(mut out, at, 8)
+    out[0]
+}
+fn put_word(at: u64, v: u64) needs { Env } {
+    let from: [u64; 1] = [v]
+    let _ = Env.put_words(at, from, 8)
+}
+/// Only the caller has what a function returned, and a thread has no terms of the caller's.
+fn shown(env: u64, k: Atoms, value: u64) -> u64 needs { Env } { if k.task == 0 { value } else { atom(env, "nil") } }
+
+/// Blood registers hooks for the end of a thread inside this image, and the threads of the VM
+/// outlive a module. So the image stays for good. One that is part of the VM does anyway.
+fn stay() needs { Env, Glue } {
+    let found = Image { path: 0, base: 0, name: 0, at: 0 }
+    let forever: i32 = if std.os.target_os() == 1 { 0x82 } else { 0x1002 }
+    if Env.image(Glue.at_load().raw(), mut found) != 0 { let _ = Env.open(found.path, forever) }
+}
+
+/// Says when a function keeps a normal scheduler for a millisecond. Once is chance, as when the
+/// system runs something else, so it takes three times. Only in development.
+fn took(k: Atoms, f: u32, us: i64) needs { Env } {
+    if us < 1000 || Env.thread_kind() != 1 { return }
+    let times = std.hot.try_with_box_mut<Vec<u32>, u32>(k.slow) { mut all =>
+        all[f.to_u64()] += 1
+        all[f.to_u64()]
+    } ?? 0
+    if times != 3 { return }
+    let (name, arity) = about(f)
+    let module = if MODULE.starts_with("Elixir.") { MODULE[7..MODULE.len()] } else { MODULE }
+    let text = "warning: $module.$name/$arity took $us us on a normal scheduler, and other processes wait for that long\n  fix: `nifs: [$name: [schedule: :dirty_cpu]]` in `use Bloodier`, or give each call less work\n"
+    let _ = Env.error_text(2, text, text.len())
+}
+
+/// Runs `f` with what is in a box, waiting for others that use it. `key` is a hash of the type,
+/// which would cost more than the rest if it were not kept in a constant.
+fn leased<T: ?Discard + std.Portable + std.Storable, R: ?Discard>(raw: u64, key: std.hot.BoxKey<T>, f: |mut T| -> R) -> R {
+    while true {
+        match move std.hot.try_box_lease<T>(raw, key) {
+            .Claimed(open) => {
+                let (lease, value) = move open
+                let r = f(mut value)
+                std.hot.box_restore(move lease, move value)
+                return move r
+            }
+            .Busy => { }
+            .Invalid => { break }
+        }
+    }
+    assert false
+    leased<T, R>(raw, key, f)
+}

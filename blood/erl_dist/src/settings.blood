@@ -1,0 +1,66 @@
+namespace erl_dist
+// What a program chooses for its node.
+
+/// Give it to [[Node.start]]. What depends on the machine, such as an address, the program can read
+/// itself: `name: "words@${std.sys.Env.var("POD_IP") ?? "127.0.0.1"}"`.
+pub struct Settings {
+    /// `name@host`, where the host is how others reach this machine.
+    name: str
+    /// Shared by all nodes of the cluster. `.None` takes it from where Erlang and releases of Elixir
+    /// have it: the variable `RELEASE_COOKIE`, or else the file `~/.erlang.cookie`.
+    cookie: Option<str> = .None
+    /// Where nodes come in, as `IP:PORT`. Port 0 picks one, and `.None` lets nobody in.
+    listen: Option<str> = .Some("0.0.0.0:0")
+    /// Tells epmd where this node listens, and answers in its place where none runs.
+    epmd: bool = true
+    /// Where epmd listens, on this machine and all others. `.None` takes the variable `ERL_EPMD_PORT`
+    /// as Erlang does, or else 4369.
+    epmd_port: Option<u16> = .None
+    /// The nodes to stay connected to: `name@host`, or `name@host:port` to go there without epmd.
+    connect: Vec<str> = []
+    /// `name@query`: stays connected to `name@ip` for each address that DNS has for `query`.
+    dns: Vec<str> = []
+    /// Finds nodes as two strategies of libcluster do.
+    gossip: Gossip = .Off
+    gossip_to: str = "233.252.1.32:45892"
+    /// How many nodes can be connected.
+    max_nodes: u64 = 64
+    /// Whether `Node.list/0` of others has this node. Their code may expect that such a node can run Elixir.
+    visible: bool = false
+}
+
+fn Settings.find_cookie(s: Settings) -> str needs { std.sys.Fs, std.sys.Env } fails { DistError } {
+    let cookie = s.look_for_cookie()?
+    if cookie == "" { fail .Protocol("the cookie is empty") }
+    cookie
+}
+fn Settings.look_for_cookie(s: Settings) -> str needs { std.sys.Fs, std.sys.Env } fails { DistError } {
+    if s.cookie is .Some(c) { return c.clone() }
+    if std.sys.Env.var("RELEASE_COOKIE") is .Some(c) { return c.trim() }
+    let file = "${std.sys.Env.var("HOME") ?? "."}/.erlang.cookie"
+    try { std.sys.Fs.read_text(file)?.trim() } catch { _ => fail .Io("there is no cookie: none in Settings, no RELEASE_COOKIE, and $file cannot be read") }
+}
+fn Settings.find_epmd(s: Settings) -> u16 needs { std.sys.Env } fails { DistError } {
+    if s.epmd_port is .Some(p) { return p }
+    let .Some(text) = std.sys.Env.var("ERL_EPMD_PORT") else { return 4369 }
+    try { port_number(text)? } catch { _ => fail .Protocol("ERL_EPMD_PORT is `$text`, which is no port") }
+}
+
+test "the cookie and the port of epmd come from the program, then from where Erlang has them" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "")])?) } {
+        assert Result.is_err(try Settings { name: "a@b" }.find_cookie())
+        std.sys.Fs.write("/.erlang.cookie", std.bytes.of_str("file\n"))?
+        assert Settings { name: "a@b" }.find_cookie()? == "file"
+        assert Settings { name: "a@b" }.find_epmd()? == 4369
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("RELEASE_COOKIE", "variable"), ("ERL_EPMD_PORT", "5000")])?) } {
+        assert Settings { name: "a@b" }.find_cookie()? == "variable"
+        assert Settings { name: "a@b", cookie: .Some("own") }.find_cookie()? == "own"
+        assert Result.is_err(try Settings { name: "a@b", cookie: .Some("") }.find_cookie())
+        assert Settings { name: "a@b" }.find_epmd()? == 5000
+        assert Settings { name: "a@b", epmd_port: .Some(6000) }.find_epmd()? == 6000
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ERL_EPMD_PORT", "x")])?) } {
+        assert Result.is_err(try Settings { name: "a@b" }.find_epmd())
+    }
+}

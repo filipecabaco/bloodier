@@ -1,0 +1,4 @@
+namespace cee
+
+extern service Pid { fn getpid() -> i32 = "getpid" }
+pub fn pid() -> i32 { 1 }

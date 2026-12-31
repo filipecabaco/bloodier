@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Bloodier: run Blood from Elixir</title>
+<meta name="description" content="Write Blood inside your Elixir modules, and run it as a NIF, in a sandboxed process, or as a node of your Elixir cluster.">
+<link rel="canonical" href="https://filipecabaco.github.io/bloodier/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Bloodier">
+<meta property="og:title" content="Bloodier: run Blood from Elixir">
+<meta property="og:description" content="Write Blood inside your Elixir modules, and run it as a NIF, in a sandboxed process, or as a node of your Elixir cluster.">
+<meta property="og:url" content="https://filipecabaco.github.io/bloodier/">
+<meta property="og:image" content="https://filipecabaco.github.io/bloodier/share.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Bloodier: run Blood from Elixir. An Elixir module with a Blood function inside, and a call to it in iex.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<nav><div><a href="./" aria-label="Bloodier, home"><img src="logo.svg" alt="">Bloodier</a><a href="./" aria-current="page">Home</a><a href="showcase.html">Tour</a><a href="https://github.com/filipecabaco/bloodier">GitHub</a></div></nav>
+<main>
+<header><div class="in top">
+<h1><img src="logo.svg" alt=""><span>Bloodier</span></h1>
+<p>write <mark>Blood</mark> inside your <mark>Elixir</mark> modules and call it like any other function.<br>
+the same code runs as a <mark>NIF</mark> or in a <mark>sandboxed process</mark>. you pick with one option.<br>
+or give Blood a machine of its own, as <mark>a node of your cluster</mark>.</p>
+<p class="go"><a class="do" href="#start">Get started</a><a href="showcase.html">Take the tour</a></p>
+<p class="soft" style="margin-top:28px">a whole module, as you would write it in <code>lib/my_app/stats.ex</code>. pick a call.</p>
+<div class="lab">
+<pre class="src" id="src"></pre>
+<div class="calls"><div id="calls" style="display:contents"></div><pre id="out" aria-live="polite"></pre><p id="why"></p></div>
+</div>
+<p class="soft" style="margin-top:28px"><b class="y">unofficial and experimental.</b> an independent project, not made or endorsed by the Blood or Elixir teams.<br>Blood is early pre-alpha. do not use this in production.</p>
+</div></header>
+
+<section><div class="in full">
+<h2>Four ways to run it<small>A NIF and a port are the same module and the same calls. A program and a node stand on their own.</small></h2>
+<div class="main">
+<div class="modes" id="modes"></div>
+<div class="two wide"><pre class="code" id="mode-code"></pre><pre class="code" id="mode-out" aria-live="polite"></pre></div>
+<p id="mode-why" style="margin-top:20px"></p>
+</div></div></section>
+
+<section><div class="in">
+<h2>What the toolkit gives you</h2>
+<div class="main">
+<h3>In your code</h3>
+<dl>
+<dt>Inline or a package</dt><dd><code>~B</code> in the module, or <code>crate:</code> for a Blood project of its own.</dd>
+<dt>Types that cross</dt><dd>Numbers, strings, lists, maps, tuples, structs, enums and optional values, with ranges checked.</dd>
+<dt>Values kept in Blood</dt><dd><code>refs:</code> gives Elixir a reference to a compiled regex or a large table. Locks are added for you.</dd>
+<dt>Calls back into Elixir</dt><dd>Take a function as a parameter. It runs in the process that made the call.</dd>
+<dt>All cores</dt><dd><code>allow: [:threads]</code> turns on Blood's parallel loops.</dd>
+</dl>
+<h3 class="next">Safety</h3>
+<dl>
+<dt>Access has to be allowed</dt><dd>Code that touches files or the network does not compile until you list it in <code>allow:</code>.</dd>
+<dt>Traps are exceptions</dt><dd>A bad index, an overflow or a division by zero raises, with the line in your <code>.ex</code> file.</dd>
+<dt>Runaway code</dt><dd><code>max_steps:</code> ends endless loops. The compiler warns about recursion that could overflow the stack.</dd>
+<dt>A real sandbox</dt><dd>Outside the VM, seccomp, Landlock and Seatbelt block what you did not allow, and time and memory have limits.</dd>
+<dt>Blood all the way</dt><dd>The code between Erlang and yours is Blood too. C is left only in the launcher and the sandbox switch.</dd>
+</dl>
+<h3 class="next">Working with it</h3>
+<dl>
+<dt>Errors with a fix</dt><dd>File, line, column and what to change, at compile time and at run time. Agents can read them as data.</dd>
+<dt>Tests in ExUnit</dt><dd><code>use Bloodier.Test, module: MyApp.Stats</code> runs the <code>test</code> blocks beside your code.</dd>
+<dt>Logs and telemetry</dt><dd>Lost processes are logged, port calls send events, and NIFs that hold a scheduler are reported in dev.</dd>
+<dt>Precompiled binaries</dt><dd><code>mix bloodier.package</code> builds for macOS and Linux, so your users need no compiler.</dd>
+</dl>
+</div></div></section>
+
+<section><div class="in">
+<h2>Fast enough to bother<small>Time divided by Rustler's for the same function. The line is Rustler. Shorter is faster.</small></h2>
+<div class="main"><div id="bars"></div>
+<p style="margin-top:20px">Over all seventeen tests, nine are faster, three equal and five slower. The worst is a regex that takes five times as long. <a href="showcase.html#speed">See all of them</a>.</p></div></div></section>
+
+<section id="start"><div class="in">
+<h2>Get started</h2>
+<div class="main"><ol>
+<li>Install Blood. You also need a C compiler to link: Xcode's tools on macOS, <code>clang</code> and <code>lld</code> on Linux.
+<pre class="code">curl -fsSL https://blood-lang.org/install.sh | sh
+blood toolchain install 0.0.28</pre></li>
+<li>Add Bloodier to <code>mix.exs</code>.
+<pre class="code">{:bloodier, github: "filipecabaco/bloodier"}</pre></li>
+<li>Paste the module from the top of this page, then try it.
+<pre class="code">iex -S mix</pre></li>
+</ol>
+<p>It needs Elixir 1.18 and OTP 26 or newer, on Apple silicon with macOS 15, or on 64-bit Linux.</p>
+<h3 class="next">Read on</h3>
+<dl>
+<dt><a href="https://github.com/filipecabaco/bloodier/blob/main/README.md">README</a></dt><dd>Setup, features and limits</dd>
+<dt><a href="https://github.com/filipecabaco/bloodier/blob/main/usage-rules.md">Usage rules</a></dt><dd>How to write fast, correct Blood, for people and coding agents</dd>
+<dt><a href="https://github.com/filipecabaco/bloodier/blob/main/guides/deploying.md">Deploying</a></dt><dd>Releases, Docker, processor types</dd>
+<dt><a href="https://github.com/filipecabaco/bloodier/blob/main/guides/clusters.md">Clusters</a></dt><dd>A Blood program as a node, found with libcluster</dd>
+<dt><a href="https://github.com/filipecabaco/bloodier/blob/main/guides/limits.md">Limits</a></dt><dd>What it cannot do, and what can still end the VM</dd>
+</dl></div></div></section>
+</main>
+<footer><div class="in"><p>MIT licence. An independent project, not affiliated with Blood, Elixir or Rustler. Their names belong to their owners.</p></div></footer>
+<script>
+{
+const $=i=>document.getElementById(i);
+{
+const src=`defmodule MyApp.Stats do
+  use Bloodier, otp_app: :my_app, max_steps: 1_000_000
+
+  ~B"""
+  pub enum StatsError { Empty }
+
+  pub struct Summary { pub mean: f64, pub max: f64 }
+
+  /// The mean and the largest value of a list.
+  pub fn summary(xs: [f64]) -> Summary fails { StatsError } {
+      if xs.len() == 0 { fail StatsError.Empty }
+      let total: f64 = 0.0
+      let max = xs[0]
+      for x in xs {
+          total += x
+          if x > max { max = x }
+      }
+      Summary { mean: total / xs.len().to_f64(), max: max }
+  }
+
+  pub fn at(xs: [f64], i: u64) -> f64 { xs[i] }
+
+  /// Counts the steps until n reaches 1. For n = 0 it never does.
+  pub fn collatz(n: u64) -> u64 {
+      let x = n
+      let steps: u64 = 0
+      while x != 1 {
+          x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }
+          steps += 1
+      }
+      steps
+  }
+
+  test "collatz of 27" { assert collatz(27) == 111 }
+  """
+end`.split('\n');
+const calls=[
+['Stats.summary([1.0, 5.0])','{:ok, %{max: 5.0, mean: 3.0}}','The Blood struct arrives as a map.',17],
+['Stats.summary([])','{:error, :empty}','A Blood failure is an ordinary error tuple.',10],
+['Stats.summary([1.0, :two])','** (Bloodier.ArgumentError) MyApp.Stats.summary/1: argument 1 (xs) is not valid\n  at: xs[1]\n  expected: a float (f64)\n  got: :two','The error says which element is wrong and what fits.',9],
+['Stats.at([1.0, 5.0], 9)','** (Bloodier.TrapError) MyApp.Stats.at/2 trapped: bounds_check, index 9 out of bounds for len 2\n  at: lib/my_app/stats.ex:21 (in at)\n  fix: check the index first: `if i < xs.len() { xs[i] } else { .. }`','A bad index raises, with the line in your .ex file. The VM keeps running.',20],
+['Stats.collatz(27)','111','A plain call took about 0.03 µs on an Apple Silicon Mac.',23],
+['Stats.collatz(0)','** (Bloodier.TrapError) MyApp.Stats.collatz/1 trapped: step_budget_exceeded\n  at: lib/my_app/stats.ex:23 (in collatz)\n  fix: look for a loop that does not end. If the work is that large, raise `nifs: [collatz: [max_steps: ..]]` in `use Bloodier`','This loop never ends. The module sets max_steps: 1_000_000, so the call is stopped.',26]];
+const lines=src.map(l=>{const s=document.createElement('span');s.innerHTML=l.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\b(defmodule|use|do|end|test|assert|pub|fn|struct|enum|let|for|in|if|else|while|fails|fail)\b|\b(f64|u64|[A-Z]\w+)\b|\b(\d[\d.]*)\b/g,(m,k,t,n)=>`<b style="font-weight:400" class="${k?'k':t?'t':'n'}">${m}</b>`);$('src').append(s);return s});
+const btns=calls.map((c,i)=>{const b=document.createElement('button');b.type='button';b.textContent=c[0];b.onclick=()=>pick(i);$('calls').append(b);return b});
+const pick=i=>{btns.forEach((b,j)=>b.setAttribute('aria-pressed',i===j));lines.forEach((l,j)=>l.classList.toggle('on',j===calls[i][3]));$('out').textContent=calls[i][1];$('why').textContent=calls[i][2]};
+pick(3);
+}
+const words='  ~B"""\n  pub fn count(text: str) -> Map<str, u64> {\n      let out: Map<str, u64> = Map.new()\n      for w in text.split(" ") {\n          out.update_or_insert_str(w,\n              { => 1 }, { mut n => n += 1 })\n      }\n      out\n  }\n  pub fn depth(n: u64) -> u64 {\n      if n == 0 { 0 } else { depth(n - 1) + 1 }\n  }\n  """\nend';
+const crash='iex> Words.count("to be or not to be")\n[[%{"be" => 2, "not" => 1, "or" => 1, "to" => 2}]]\n\n# recursion too deep for any stack\niex> Words.depth(100_000_000)\n[[** (Bloodier.PortError) MyApp.Words.depth/1 crashed (signal 11)\n  fix: look for recursion that goes too deep, or a fault in C code. Other calls are not affected]]\n\niex> Words.count("still here")\n[[%{"here" => 1, "still" => 1}]]';
+const modes=[
+['NIF','0.03 µs a call','defmodule MyApp.Words do\n  use Bloodier, otp_app: :my_app,\n    [[nifs: [depth: [max_steps: 10_000]]]]\n\n'+words,
+ 'iex> Words.count("to be or not to be")\n[[%{"be" => 2, "not" => 1, "or" => 1, "to" => 2}]]\n\n# without max_steps, the compiler says\n[[warning: depth can call itself, and a NIF that does so too many times overflows the stack and ends the VM.]]',
+ 'Inside the VM, for small and frequent calls to code you trust. A trap raises an exception, but a stack overflow still ends the VM, so recursion gets a step limit.'],
+['Port','about 10 µs','defmodule MyApp.Words do\n  use Bloodier, otp_app: :my_app,\n    [[port: [size: 4, timeout: 1_000]]]\n\n'+words+'\n\n# in your supervisor\nchildren = [MyApp.Words]',crash,
+ 'In sandboxed processes beside the VM, for long work, deep recursion, C code or input you do not trust. A crash ends one process, and the next call gets a new one.'],
+['Program','a whole program','defmodule MyApp.Sort do\n  use [[Bloodier.Program]],\n    otp_app: :my_app,\n    path: "/usr/bin/sort"\nend',
+ 'iex> Sort.run(["-n"], input: ["10\\n", "9\\n"])\n[[{"9\\n10\\n", 0}]]',
+ 'Blood code with a main, or a tool you already have. Input and output stream at the pace of the slower side, and nothing outlives the caller.'],
+['Node','about 60 µs','// words/src/main.blood\nnamespace words\n\nfn count(text: str) -> erl_dist.Term {\n    let seen: Map<str, i64> = Map.new()\n    for w in text.split(" ") {\n        seen.update_or_insert_str(w,\n            { => 1 }, { mut n => n += 1 })\n    }\n    let pairs: Vec<(erl_dist.Term, erl_dist.Term)> = []\n    for w in seen.keys_view() {\n        pairs.push((erl_dist.text(w),\n            .Int(seen.lookup(w) ?? 0)))\n    }\n    .Map(move pairs)\n}\n\n// the process :words of this node\nfn serve(node: erl_dist.Node)\n    fails { erl_dist.DistError, erl_dist.Stopped } {\n    let inbox = [[node.register("words")?]]\n    defer node.unregister(move inbox,\n        erl_dist.atom("normal"))\n    while true {\n        match inbox.receive()? {\n            [[.Call { from, request } => node.reply(from,\n                count(request.as_text() ?? ""))]]\n            _ => {}\n        }\n    }\n}\n\npub fn main() -> u8\n    fails { erl_dist.DistError, erl_dist.Stopped } {\n    provide { std.sys.Host, std.tasks.PoolTasks } {\n        let node = try {\n            erl_dist.Node.start(erl_dist.Settings {\n                [[name: "words@10.0.0.7"\n                gossip: .Open]]\n            })?\n        } catch { e => {\n            std.sys.Stdio.eprintln(e.message())\n            return 1\n        } }\n        defer node.close()\n        let _ = all { serve(node)?, node.serve() }\n        0\n    }\n}',
+ '# lib/my_app/application.ex\ndefmodule MyApp.Application do\n  use Application\n\n  def start(_type, _args) do\n    topologies = [\n      blood: [[[strategy: Cluster.Strategy.Gossip]]]\n    ]\n\n    children = [\n      {Cluster.Supervisor,\n       [topologies, [name: MyApp.Cluster]]}\n    ]\n\n    Supervisor.start_link(children,\n      strategy: :one_for_one)\n  end\nend\n\n# on the other machine, with no Erlang installed\n$ blood build words.main --release -o words\n$ RELEASE_COOKIE=.. ./words\n\niex> Node.list(:connected)\n[[[:"words@10.0.0.7"]]]\n\niex> GenServer.call({:words, :"words@10.0.0.7"},\n...>   "to be or not to be")\n[[%{"be" => 2, "not" => 1, "or" => 1, "to" => 2}]]',
+ 'A Blood program on a machine of its own, which needs no Erlang. It speaks Erlang\'s distribution protocol, so libcluster finds it and your code talks to it as to any other node. It can call yours too. The time is for one on the same machine. Run it only on networks you trust: whoever has the cookie controls the cluster.']];
+const paint=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/^(?:#|\/\/) .*$/gm,'<i>$&</i>').replace(/\[\[([^]*?)\]\](?!\])/g,'<b class="y">$1</b>');
+const btns=modes.map((m,i)=>{const b=document.createElement('button');b.type='button';b.innerHTML=`${m[0]}<small>${m[1]}</small>`;b.onclick=()=>pick(i);$('modes').append(b);return b});
+const pick=i=>{btns.forEach((b,j)=>b.setAttribute('aria-pressed',i===j));$('mode-code').innerHTML=paint(modes[i][2]);$('mode-out').innerHTML=paint(modes[i][3]);$('mode-why').textContent=modes[i][4]};
+pick(1);
+$('bars').innerHTML=[['Count 20,000 words',0.68],['Add two integers',0.72],['Scale 10,000 maps',0.88],['Look up a word in a kept table',1.00],['Compute (Collatz to 100,000)',1.15],['Upcase a 1 MB binary',1.27]].map(([n,x])=>`<div class="row"><span>${n}</span><b>${x.toFixed(2)}×</b><div class="track"><div style="width:${x*18}%"></div></div></div>`).join('');
+}
+</script>
+</body>
+</html>

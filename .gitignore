@@ -1,0 +1,9 @@
+/_build
+/deps
+/priv/native
+*.beam
+erl_crash.dump
+/tmp
+/cover
+/doc
+/bloodier-*.tar

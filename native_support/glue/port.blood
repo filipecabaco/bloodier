@@ -1,0 +1,699 @@
+namespace bloodier_glue
+// What makes a program of the generated code, for a module with `port:`. Requests come in on
+// descriptor 3 and answers go out on 4, so standard output stays free.
+//
+// Request: number of the function (2 bytes), number of arguments (1), then for each its size (8)
+// and the term in Erlang's external format. Answer: a byte that says what follows, then a term.
+//
+// `Env` stands in for the API that a NIF gets from Erlang. A term is a number: what kind it is,
+// and where in a list of words the rest is. The words of a request do not change during the
+// call, so reading them takes no lock.
+//
+// `serve` answers one request after the other. A trap ends it, `main` has the error sent, and
+// starts it again with nothing of the call left.
+
+const IN: i32 = 3
+const OUT: i32 = 4
+const DONE: u8 = 0
+const RAISED: u8 = 1
+const READY: u8 = 2
+const REFUSED_START: u8 = 3
+const TRAPPED: u8 = 4
+const CALLS: u8 = 5
+/// The program ends with this when a frame makes no sense.
+const BROKEN: i32 = 96
+
+shareable extern service Sys {
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn free(at: u64) -> () = "free"
+    fn strlen(text: u64) -> u64 = "strlen"
+    fn copy(to: u64, from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_bytes(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_words(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy"
+    fn put_words(to: u64, @ptr from: [u64], n: u64) -> u64 = "memcpy"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, from: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
+    fn flags(fd: i32, cmd: i32) -> i32 = "fcntl"
+    fn exit(status: i32) -> () = "_exit"
+    fn limit(caps: u64, paths: u64) -> u64 = "bly_sandbox_after_load"
+}
+
+// What outlives a trap: the value of `state:`, and which function runs.
+const SHARD: u64 = 0
+const KEY: u64 = 1
+const MADE: u64 = 2
+const CALL: u64 = 3
+const NOTED: u64 = 4
+const WORDS: u64 = 5
+
+fn word(at: u64, i: u64) -> u64 needs { Sys } {
+    let out: [u64; 1] = [0]
+    let _ = Sys.copy_words(mut out, at + 8 * i, 8)
+    out[0]
+}
+fn put_word(at: u64, i: u64, v: u64) needs { Sys } {
+    let from: [u64; 1] = [v]
+    let _ = Sys.put_words(at + 8 * i, from, 8)
+}
+
+// -- terms ----------------------------------------------------------------------
+
+// A small integer is odd: twice itself, moved up by BIAS, plus one. The kinds of all others are
+// even. OWN marks what the call made, against what came with the request.
+const BIAS: i64 = 1i64 << 61
+const OWN: u64 = 1u64 << 63
+const MAP: u64 = 2
+const ATOM: u64 = 4
+const BIN: u64 = 6
+/// Integers too large to be small, as they are, and below zero without the sign.
+const UINT: u64 = 8
+const NEGATIVE: u64 = 10
+const FLOAT: u64 = 12
+const LIST: u64 = 14
+const TUPLE: u64 = 16
+/// Bytes that are already in the external format.
+const RAW: u64 = 18
+/// Of a kind that no type accepts, as a pid. A function refuses it.
+const OPAQUE: u64 = 20
+/// The empty list has no words. Any other ends with END and what follows, the empty list mostly.
+const NIL: u64 = LIST
+const END: u64 = 0
+const DEEPEST: u32 = 10_000
+
+struct Terms { words: Vec<u64>, bytes: Vec<u8> }
+/// Nothing is at the first word, or a list there would look like NIL.
+fn no_terms() -> Terms { Terms { words: [0], bytes: [] } }
+fn kind(t: u64) -> u64 { if t & 1 == 1 { 1 } else { t & 31 } }
+fn place(t: u64) -> u64 { (t & ~OWN) >> 5 }
+fn small(v: i64) -> bool { v >= -BIAS && v < BIAS }
+fn int(v: i64) -> u64 { (v + BIAS).to_u64() << 1 | 1 }
+fn int_of(t: u64) -> i64 { (t >> 1).to_i64() - BIAS }
+
+/// Adds words, and answers a term of this kind that has them.
+fn add(mut to: Terms, own: u64, kind: u64, words: [u64]) -> u64 {
+    let at = to.words.len()
+    for w in words { to.words.push(w) }
+    own | at << 5 | kind
+}
+fn uint(mut to: Terms, own: u64, v: u64) -> u64 { if v < BIAS.to_u64() { int(v.to_i64()) } else { add(mut to, own, UINT, [v]) } }
+/// The one with this many below zero.
+fn below(mut to: Terms, own: u64, n: u64) -> u64 { if n <= BIAS.to_u64() { int(-n.to_i64()) } else { add(mut to, own, NEGATIVE, [n]) } }
+
+/// Every atom has one number, so equal atoms are equal terms.
+struct Names { bytes: Vec<u8>, ends: Vec<u64>, hashes: Vec<u64>, found: Map<u64, u64> }
+fn name_term(mut n: Names, name: [u8]) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for b in name { hash = (hash ^ b.to_u64()).wrapping_mul(1099511628211) }
+    while n.found.lookup(hash) is .Some(i) {
+        if name_of(n, i) == name { return i << 5 | ATOM }
+        hash = hash.wrapping_add(1)
+    }
+    let i = n.ends.len()
+    for b in name { n.bytes.push(b) }
+    n.ends.push(n.bytes.len())
+    n.hashes.push(hash)
+    n.found.insert(hash, i)
+    i << 5 | ATOM
+}
+fn name_of(n: Names, i: u64) -> [u8] { n.bytes[if i == 0 { 0 } else { n.ends[i - 1] }..n.ends[i]] }
+/// Forgets all after the first `keep`.
+fn forget(mut n: Names, keep: u64) {
+    if n.ends.len() == keep { return }
+    for i in keep..n.ends.len() { let _ = n.found.remove(n.hashes[i]) }
+    n.bytes.truncate(if keep == 0 { 0 } else { n.ends[keep - 1] })
+    n.ends.truncate(keep)
+    n.hashes.truncate(keep)
+}
+
+fn number(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + n { v = v << 8 | b[i].to_u64() }
+    v
+}
+
+/// Reads the term at `at` in the bytes of `to`, moves `at` behind it, and answers it. Answers 0 for
+/// a kind no type accepts, and then so is all around it.
+fn parse(mut to: Terms, own: u64, mut names: Names, mut at: u64, end: u64, depth: u32) -> u64 {
+    if at >= end || depth > DEEPEST { return 0 }
+    let tag = to.bytes[at]
+    at += 1
+    let left = end - at
+    match tag {
+        97 => {
+            if left < 1 { return 0 }
+            at += 1
+            int(to.bytes[at - 1].to_i64())
+        }
+        98 => {
+            if left < 4 { return 0 }
+            at += 4
+            let v = number(to.bytes, at - 4, 4).to_i64()
+            int(if v >= 1i64 << 31 { v - (1i64 << 32) } else { v })
+        }
+        70 => {
+            if left < 8 { return 0 }
+            at += 8
+            let bits = number(to.bytes, at - 8, 8)
+            add(mut to, own, FLOAT, [bits])
+        }
+        106 => NIL
+        118 | 119 => {
+            let width: u64 = if tag == 119 { 1 } else { 2 }
+            if left < width { return 0 }
+            let n = number(to.bytes, at, width)
+            if left - width < n { return 0 }
+            at += width + n
+            name_term(mut names, to.bytes[at - n..at])
+        }
+        109 => {
+            if left < 4 { return 0 }
+            let n = number(to.bytes, at, 4)
+            if left - 4 < n { return 0 }
+            at += 4 + n
+            add(mut to, own, BIN, [at - n, n])
+        }
+        110 => {
+            if left < 2 { return 0 }
+            let n = to.bytes[at].to_u64()
+            let negative = to.bytes[at + 1] != 0
+            if left - 2 < n || n > 8 { return 0 }
+            at += 2 + n
+            let v: u64 = 0
+            for i in 0..n { v |= to.bytes[at - n + i].to_u64() << (8 * i) }
+            if !negative { return uint(mut to, own, v) }
+            if v > 1u64 << 63 { return 0 }
+            below(mut to, own, v)
+        }
+        107 => {
+            if left < 2 { return 0 }
+            let n = number(to.bytes, at, 2)
+            if left - 2 < n { return 0 }
+            at += 2 + n
+            let first = to.words.len()
+            for i in at - n..at { to.words.push(int(to.bytes[i].to_i64())) }
+            to.words.push(END)
+            to.words.push(NIL)
+            if n == 0 { NIL } else { own | first << 5 | LIST }
+        }
+        108 => {
+            if left < 4 { return 0 }
+            let n = number(to.bytes, at, 4)
+            // Each element takes a byte or more, so a false length cannot take much memory.
+            if left - 4 < n { return 0 }
+            at += 4
+            let first = room(mut to, n + 2)
+            for i in first..first + n {
+                let el = parse(mut to, own, mut names, mut at, end, depth + 1)
+                if el == 0 { return 0 }
+                to.words[i] = el
+            }
+            to.words[first + n] = END
+            let last = parse(mut to, own, mut names, mut at, end, depth + 1)
+            to.words[first + n + 1] = last
+            if last == 0 || n == 0 { last } else { own | first << 5 | LIST }
+        }
+        104 | 105 | 116 => {
+            let width: u64 = if tag == 104 { 1 } else { 4 }
+            if left < width { return 0 }
+            let n = number(to.bytes, at, width)
+            let all = if tag == 116 { 2 * n } else { n }
+            if left - width < all { return 0 }
+            at += width
+            let first = room(mut to, all + 1)
+            to.words[first] = n
+            for i in first + 1..first + 1 + all {
+                let el = parse(mut to, own, mut names, mut at, end, depth + 1)
+                if el == 0 { return 0 }
+                to.words[i] = el
+            }
+            own | first << 5 | (if tag == 116 { MAP } else { TUPLE })
+        }
+        _ => 0
+    }
+}
+fn room(mut to: Terms, n: u64) -> u64 {
+    let first = to.words.len()
+    // It makes room for exactly so many, so for a few the list had better grow by itself.
+    if n > first { to.words.reserve(n) }
+    for _ in 0..n { to.words.push(0) }
+    first
+}
+/// A whole term, or OPAQUE for one that no type accepts.
+fn parse_all(mut to: Terms, own: u64, mut names: Names, from: u64, end: u64) -> u64 {
+    let at = from
+    let t = parse(mut to, own, mut names, mut at, end, 0)
+    if t == 0 || at != end { OPAQUE } else { t }
+}
+
+fn head(mut out: std.bytes.Bytes, tag: u8, n: u64, width: u64) {
+    assert n >> (8 * width - 1) >> 1 == 0
+    out.push_byte(tag)
+    match width {
+        1 => { out.push_byte(n.to_u8()) }
+        2 => { out.push_u16_be(n.to_u16()) }
+        _ => { out.push_u32_be(n.to_u32()) }
+    }
+}
+/// The shortest form, since Erlang wants no leading zeros.
+fn big(mut out: std.bytes.Bytes, v: u64, negative: bool) {
+    let n: u64 = 1
+    while n < 8 && v >> (8 * n) != 0 { n += 1 }
+    out.push_byte(110)
+    out.push_byte(n.to_u8())
+    out.push_byte(if negative { 1 } else { 0 })
+    for i in 0..n { out.push_byte((v >> (8 * i) & 255).to_u8()) }
+}
+fn encode(mut out: std.bytes.Bytes, request: Terms, own: Terms, names: Names, t: u64) {
+    if t & 1 == 1 {
+        let v = int_of(t)
+        if v >= 0 && v < 256 {
+            out.push_byte(97)
+            out.push_byte(v.to_u8())
+        } else if v >= -(1i64 << 31) && v < 1i64 << 31 {
+            out.push_byte(98)
+            out.push_u32_be((if v < 0 { v + (1i64 << 32) } else { v }).to_u32())
+        } else {
+            big(mut out, v.unsigned_abs(), v < 0)
+        }
+        return
+    }
+    // Slices, since a name for either of the two would be a copy of it.
+    let words: [u64] = if t & OWN != 0 { own.words.view_of() } else { request.words.view_of() }
+    let bytes: [u8] = if t & OWN != 0 { own.bytes.view_of() } else { request.bytes.view_of() }
+    let at = place(t)
+    match kind(t) {
+        ATOM => {
+            let name = name_of(names, at)
+            head(mut out, 118, name.len(), 2)
+            out.push_bytes(name)
+        }
+        BIN => {
+            let (start, n) = (words[at], words[at + 1])
+            head(mut out, 109, n, 4)
+            out.push_bytes(bytes[start..start + n])
+        }
+        RAW => {
+            let (start, n) = (words[at], words[at + 1])
+            out.push_bytes(bytes[start..start + n])
+        }
+        UINT => { big(mut out, words[at], false) }
+        NEGATIVE => { big(mut out, words[at], true) }
+        FLOAT => {
+            out.push_byte(70)
+            out.push_u64_be(words[at])
+        }
+        LIST => {
+            if t == NIL {
+                out.push_byte(106)
+                return
+            }
+            let end = at
+            while words[end] != END { end += 1 }
+            head(mut out, 108, end - at, 4)
+            for el in words[at..end] { encode(mut out, request, own, names, el) }
+            encode(mut out, request, own, names, words[end + 1])
+        }
+        TUPLE => {
+            let n = words[at]
+            if n < 256 { head(mut out, 104, n, 1) } else { head(mut out, 105, n, 4) }
+            for el in words[at + 1..at + 1 + n] { encode(mut out, request, own, names, el) }
+        }
+        MAP => {
+            let n = words[at]
+            head(mut out, 116, n, 4)
+            for el in words[at + 1..at + 1 + 2 * n] { encode(mut out, request, own, names, el) }
+        }
+        // Only the caller has it.
+        _ => {
+            head(mut out, 119, 3, 1)
+            out.push_str("nil")
+        }
+    }
+}
+
+// -- what a NIF gets from Erlang ------------------------------------------------
+
+@derive(Copy) struct Binary { size: u64, at: u64, own: bool }
+fn no_binary() -> Binary { Binary { size: 0, at: 0, own: false } }
+
+service Env {
+    fn get_int64(env: u64, t: u64, mut out: i64) -> i32
+    fn get_uint64(env: u64, t: u64, mut out: u64) -> i32
+    fn get_double(env: u64, t: u64, mut out: f64) -> i32
+    fn get_list_cell(env: u64, t: u64, mut head: u64, mut rest: u64) -> i32
+    fn is_empty_list(env: u64, t: u64) -> i32
+    fn is_map(env: u64, t: u64) -> i32
+    fn get_map_value(env: u64, t: u64, key: u64, mut value: u64) -> i32
+    fn make_int64(env: u64, v: i64) -> u64
+    fn make_uint64(env: u64, v: u64) -> u64
+    fn make_double(env: u64, v: f64) -> u64
+    fn make_atom(env: u64, name: str) -> u64
+    fn make_list(env: u64, els: [u64]) -> u64
+    fn make_tuple(env: u64, els: [u64], n: u32) -> u64
+    fn make_map(env: u64, keys: [u64], values: [u64], n: u64, mut out: u64) -> i32
+    fn make_new_map(env: u64) -> u64
+    fn make_map_put(env: u64, map: u64, key: u64, value: u64, mut out: u64) -> i32
+    // The rest is only for this file.
+    fn inspect(t: u64, mut b: Binary) -> bool
+    fn copy(mut to: Vec<u8>, at: u64, b: Binary)
+    fn copy_short(mut to: [u8], b: Binary)
+    fn new_binary(bytes: [u8], kind: u64) -> u64
+    /// The words of a tuple or map, if there are so many. Any number is good if `n` is `ANY`.
+    fn parts(t: u64, kind: u64, n: u64, mut out: Vec<u64>) -> bool
+    fn note(what: i64)
+    fn noted() -> i64
+    fn raise()
+    fn mark()
+    fn ask(n: u32, args: u64) -> u64
+    fn forget_answer()
+    fn state(mut shard: u64, mut key: u64) -> bool
+    fn keep_state(shard: u64, key: u64)
+}
+const ANY: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What one call makes.
+struct Own { terms: Terms, names: Names, answer: Vec<u8>, raised: bool, words_before: u64, bytes_before: u64 }
+fn no_own() -> Own {
+    Own { terms: no_terms(), names: Names { bytes: [], ends: [], hashes: [], found: Map.new() }, answer: [], raised: false, words_before: 0, bytes_before: 0 }
+}
+
+/// One word of a term, from where it is.
+fn at_word(request: Terms, own: std.sync.Mutex<Own>, t: u64, i: u64) -> u64 {
+    if t & OWN == 0 { return request.words[place(t) + i] }
+    std.sync.Mutex.with(own) { mut o => o.terms.words[place(t) + i] }
+}
+fn made(own: std.sync.Mutex<Own>, kind: u64, words: [u64]) -> u64 { std.sync.Mutex.with(own) { mut o => add(mut o.terms, OWN, kind, words) } }
+
+layer Env.Terms(request: view Terms, own: view std.sync.Mutex<Own>, words: u64): Env needs { Sys } {
+    fn get_int64(env: u64, t: u64, mut out: i64) -> i32 {
+        match kind(t) {
+            1 => { out = int_of(t) }
+            UINT => {
+                let v = at_word(request, own, t, 0)
+                if v >= 1u64 << 63 { return 0 }
+                out = v.to_i64()
+            }
+            NEGATIVE => { out = -1 - (at_word(request, own, t, 0) - 1).to_i64() }
+            _ => return 0
+        }
+        1
+    }
+    fn get_uint64(env: u64, t: u64, mut out: u64) -> i32 {
+        match kind(t) {
+            1 => {
+                let v = int_of(t)
+                if v < 0 { return 0 }
+                out = v.to_u64()
+            }
+            UINT => { out = at_word(request, own, t, 0) }
+            _ => return 0
+        }
+        1
+    }
+    fn get_double(env: u64, t: u64, mut out: f64) -> i32 {
+        if kind(t) != FLOAT { return 0 }
+        out = std.f64.from_bits(at_word(request, own, t, 0))
+        1
+    }
+    fn get_list_cell(env: u64, t: u64, mut head: u64, mut rest: u64) -> i32 {
+        if t == NIL || kind(t) != LIST { return 0 }
+        head = at_word(request, own, t, 0)
+        rest = if at_word(request, own, t, 1) == END { at_word(request, own, t, 2) } else { t + 32 }
+        1
+    }
+    fn is_empty_list(env: u64, t: u64) -> i32 { if t == NIL { 1 } else { 0 } }
+    fn is_map(env: u64, t: u64) -> i32 { if kind(t) == MAP { 1 } else { 0 } }
+    /// Only ever asked for atoms.
+    fn get_map_value(env: u64, t: u64, key: u64, mut value: u64) -> i32 {
+        if kind(t) != MAP { return 0 }
+        for i in 0..at_word(request, own, t, 0) {
+            if at_word(request, own, t, 1 + 2 * i) == key {
+                value = at_word(request, own, t, 2 + 2 * i)
+                return 1
+            }
+        }
+        0
+    }
+    fn make_int64(env: u64, v: i64) -> u64 { if small(v) { int(v) } else if v < 0 { made(own, NEGATIVE, [v.unsigned_abs()]) } else { made(own, UINT, [v.to_u64()]) } }
+    fn make_uint64(env: u64, v: u64) -> u64 { if v < BIAS.to_u64() { int(v.to_i64()) } else { made(own, UINT, [v]) } }
+    fn make_double(env: u64, v: f64) -> u64 { made(own, FLOAT, [std.f64.to_bits(v)]) }
+    fn make_atom(env: u64, name: str) -> u64 { std.sync.Mutex.with(own) { mut o => name_term(mut o.names, name) } }
+    fn make_list(env: u64, els: [u64]) -> u64 {
+        if els.len() == 0 { return NIL }
+        std.sync.Mutex.with(own) { mut o =>
+            let t = add(mut o.terms, OWN, LIST, els)
+            o.terms.words.push(END)
+            o.terms.words.push(NIL)
+            t
+        }
+    }
+    fn make_tuple(env: u64, els: [u64], n: u32) -> u64 {
+        std.sync.Mutex.with(own) { mut o =>
+            let t = add(mut o.terms, OWN, TUPLE, [n.to_u64()])
+            for el in els { o.terms.words.push(el) }
+            t
+        }
+    }
+    /// Keys come from a Blood map or a struct, so they never repeat.
+    fn make_map(env: u64, keys: [u64], values: [u64], n: u64, mut out: u64) -> i32 {
+        out = std.sync.Mutex.with(own) { mut o =>
+            let t = add(mut o.terms, OWN, MAP, [n])
+            for i in 0..n {
+                o.terms.words.push(keys[i])
+                o.terms.words.push(values[i])
+            }
+            t
+        }
+        1
+    }
+    fn make_new_map(env: u64) -> u64 { made(own, MAP, [0]) }
+    fn make_map_put(env: u64, map: u64, key: u64, value: u64, mut out: u64) -> i32 { 0 }
+
+    fn inspect(t: u64, mut b: Binary) -> bool {
+        if kind(t) != BIN { return false }
+        b = Binary { at: at_word(request, own, t, 0), size: at_word(request, own, t, 1), own: t & OWN != 0 }
+        true
+    }
+    fn copy(mut to: Vec<u8>, at: u64, b: Binary) {
+        if b.own { std.sync.Mutex.with(own) { mut o => to.copy_from_slice(at, o.terms.bytes, b.at, b.size) } } else { to.copy_from_slice(at, request.bytes, b.at, b.size) }
+    }
+    fn copy_short(mut to: [u8], b: Binary) {
+        if !b.own {
+            copy_from(mut to[0..b.size], request.bytes, b.at)
+            return
+        }
+        let mine: Vec<u8> = std.sync.Mutex.with(own) { mut o => part(o.terms, b) }
+        copy_from(mut to[0..b.size], mine, 0)
+    }
+    fn new_binary(bytes: [u8], kind: u64) -> u64 {
+        std.sync.Mutex.with(own) { mut o =>
+            let at = o.terms.bytes.len()
+            append(mut o.terms.bytes, bytes)
+            add(mut o.terms, OWN, kind, [at, bytes.len()])
+        }
+    }
+    fn parts(t: u64, kind: u64, n: u64, mut out: Vec<u64>) -> bool {
+        if t & 31 != kind || t & 1 == 1 { return false }
+        let have = at_word(request, own, t, 0)
+        if n != ANY && n != have { return false }
+        for i in 0..(if kind == MAP { 2 * have } else { have }) { out.push(at_word(request, own, t, 1 + i)) }
+        true
+    }
+    fn note(what: i64) { put_word(words, NOTED, what.to_u64()) }
+    fn noted() -> i64 { word(words, NOTED).to_i64() }
+    fn raise() { std.sync.Mutex.with(own) { mut o => { o.raised = true } } }
+    fn mark() {
+        std.sync.Mutex.with(own) { mut o =>
+            o.words_before = o.terms.words.len()
+            o.bytes_before = o.terms.bytes.len()
+        }
+    }
+    /// Asks Elixir: which function, then its arguments. The answer is one term.
+    fn ask(n: u32, args: u64) -> u64 {
+        if word(words, NOTED) != 0 { return 0 }
+        std.sync.Mutex.with(own) { mut o =>
+            let out = frame(CALLS)
+            out.push_byte(n.to_u8())
+            out.push_byte(131)
+            encode(mut out, request, o.terms, o.names, args)
+            send(mut out)
+            let size = receive(mut o.answer)
+            if size < 2 { Sys.exit(BROKEN) }
+            let at = o.terms.bytes.len()
+            append(mut o.terms.bytes, o.answer[1..size])
+            let end = o.terms.bytes.len()
+            parse_all(mut o.terms, OWN, mut o.names, at, end)
+        }
+    }
+    /// What a call back needs is dropped when it ends, so a loop of them uses no more.
+    fn forget_answer() {
+        std.sync.Mutex.with(own) { mut o =>
+            o.terms.words.truncate(o.words_before)
+            o.terms.bytes.truncate(o.bytes_before)
+        }
+    }
+    fn state(mut shard: u64, mut key: u64) -> bool {
+        shard = word(words, SHARD)
+        key = word(words, KEY)
+        word(words, MADE) != 0
+    }
+    fn keep_state(shard: u64, key: u64) {
+        put_word(words, SHARD, shard)
+        put_word(words, KEY, key)
+        put_word(words, MADE, 1)
+    }
+}
+fn part(t: Terms, b: Binary) -> Vec<u8> { t.bytes[b.at..b.at + b.size].to_vec() }
+fn copy_from(mut to: [u8], bytes: [u8], at: u64) { for i in 0..to.len() { to[i] = bytes[at + i] } }
+fn append(mut to: Vec<u8>, more: [u8]) { if more.len() > to.len() { to.append_copy(more.to_vec()) } else { for b in more { to.push(b) } } }
+
+fn inspect(env: u64, t: u64, mut b: Binary) -> bool needs { Env } { Env.inspect(t, mut b) }
+fn copy_out(mut to: Vec<u8>, at: u64, b: Binary) needs { Env } { Env.copy(mut to, at, b) }
+fn copy_short(mut to: [u8], b: Binary) needs { Env } { Env.copy_short(mut to, b) }
+fn bytes_term(env: u64, bytes: [u8]) -> u64 needs { Env } { Env.new_binary(bytes, BIN) }
+fn etf_term(env: u64, bytes: [u8]) -> u64 needs { Env } { Env.new_binary(bytes[1..bytes.len()], RAW) }
+fn get_tuple(env: u64, t: u64, mut els: [u64]) -> bool needs { Env } {
+    let found = Vec.with_capacity<u64>(els.len())
+    if !Env.parts(t, TUPLE, els.len(), mut found) { return false }
+    for i in 0..els.len() { els[i] = found[i] }
+    true
+}
+fn get_pairs(env: u64, t: u64) -> Vec<u64> needs { Env } fails { BadTerm } {
+    let out: Vec<u64> = []
+    if !Env.parts(t, MAP, ANY, mut out) { fail BadTerm {} }
+    out
+}
+fn throw(env: u64, k: Atoms, error: u64) -> u64 needs { Env } {
+    Env.raise()
+    error
+}
+fn note(env: u64, k: Atoms, what: i64) needs { Env } { Env.note(what) }
+fn noted(env: u64, k: Atoms) -> i64 needs { Env } { Env.noted() }
+/// The caller still has its arguments, so errors go back without them.
+fn shown(env: u64, k: Atoms, value: u64) -> u64 { k.a_nil }
+fn state_get(k: Atoms, mut shard: u64, mut key: u64) -> bool needs { Env } { Env.state(mut shard, mut key) }
+fn state_set(k: Atoms, shard: u64, key: u64) needs { Env } { Env.keep_state(shard, key) }
+
+fn call_open(env: u64, k: Atoms) -> u64 needs { Env } {
+    Env.mark()
+    env
+}
+fn call_env(env: u64, k: Atoms) -> u64 { env }
+fn call_close(k: Atoms) needs { Env } { Env.forget_answer() }
+/// Answers 0 if there is no value, and then the call traps.
+fn call(env: u64, k: Atoms, n: u32, args: u64) -> u64 needs { Env } { Env.ask(n, args) }
+
+// -- the program ----------------------------------------------------------------
+
+/// Starts a frame. The size comes last, in `send`.
+fn frame(kind: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_be(0)
+    out.push_byte(kind)
+    out
+}
+fn send(mut out: std.bytes.Bytes) needs { Sys } {
+    let n = out.len() - 4
+    if n > 0xFFFF_FFFF { Sys.exit(BROKEN) }
+    let size = std.bytes.Bytes.with_capacity(4)
+    size.push_u32_be(n.to_u32())
+    out.copy_from_slice(0, size, 0, 4)
+    let at: u64 = 0
+    while at < out.len() {
+        let to = std.num.min(out.len(), at + PIECE)
+        let n = Sys.write(OUT, out.view_of()[at..to]) catch { std.os.Errno { code } => {
+            // Whoever asked is gone.
+            if code != 4 { Sys.exit(0) }
+            0
+        } }
+        at += n.to_u64()
+    }
+}
+const PIECE: u64 = 1 << 30
+fn take(mut into: [u8]) needs { Sys } {
+    let at: u64 = 0
+    while at < into.len() {
+        let to = std.num.min(into.len(), at + PIECE)
+        let n = Sys.read(IN, mut into[at..to]) catch { std.os.Errno { code } => {
+            if code != 4 { Sys.exit(BROKEN) }
+            -1
+        } }
+        // Erlang closed the port.
+        if n == 0 { Sys.exit(0) }
+        if n > 0 { at += n.to_u64() }
+    }
+}
+/// Reads a frame into the start of `into`, and answers its size.
+fn receive(mut into: Vec<u8>) -> u64 needs { Sys } {
+    let size: [u8; 4] = [0; 4]
+    take(mut size)
+    let n = number(size, 0, 4)
+    // Kept between calls, unless it is large.
+    if n > into.len() || into.len() > 4 << 20 { into = Vec.filled<u8>(std.num.max(n, 65536), 0) }
+    take(mut into[0..n])
+    n
+}
+fn say(kind: u8, text: str) needs { Sys } {
+    let out = frame(kind)
+    out.push_str(text)
+    send(mut out)
+}
+
+/// One request: the function, and its arguments as terms.
+fn next(mut request: Terms, own: std.sync.Mutex<Own>, mut argv: Vec<u64>) -> u32 needs { Sys } {
+    request.words.truncate(1)
+    argv.clear()
+    let n = receive(mut request.bytes)
+    if n < 3 { Sys.exit(BROKEN) }
+    let f = number(request.bytes, 0, 2).to_u32()
+    let at: u64 = 3
+    for _ in 0..request.bytes[2] {
+        if n - at < 8 { Sys.exit(BROKEN) }
+        let size = number(request.bytes, at, 8)
+        at += 8
+        if size < 1 || size > n - at { Sys.exit(BROKEN) }
+        // The first byte is the version of the format.
+        argv.push(std.sync.Mutex.with(own) { mut o => parse_all(mut request, 0, mut o.names, at + 1, at + size) })
+        at += size
+    }
+    f
+}
+fn reply(request: Terms, own: std.sync.Mutex<Own>, t: u64, trapped: bool, keep: u64) needs { Sys } {
+    std.sync.Mutex.with(own) { mut o =>
+        let out = frame(if trapped { TRAPPED } else if o.raised { RAISED } else { DONE })
+        out.push_byte(131)
+        encode(mut out, request, o.terms, o.names, t)
+        send(mut out)
+        o.terms.words.truncate(1)
+        o.raised = false
+        if o.terms.bytes.len() > 4 << 20 { o.terms.bytes = [] } else { o.terms.bytes.clear() }
+        forget(mut o.names, keep)
+    }
+}
+
+/// Checks how the program was started, and takes away what it only needed to start. Answers where
+/// its words are, or 0 if it cannot run.
+fn begin(argc: i32, argv: u64) -> u64 needs { Sys } {
+    if argc < 2 || Sys.flags(IN, 1) < 0 || Sys.flags(OUT, 1) < 0 {
+        let _ = Sys.write(2, "This program is part of a Bloodier module and is started by it.\n") catch { std.os.Errno { .. } => 0 }
+        return 0
+    }
+    // Closed in programs that this one starts.
+    let _ = Sys.fcntl(IN, 2, 1)
+    let _ = Sys.fcntl(OUT, 2, 1)
+    let args: [u64; 2] = [0; 2]
+    let _ = Sys.copy_words(mut args, argv, 16)
+    let why = Sys.limit(args[1], argv + 16)
+    if why != 0 {
+        let n = Sys.strlen(why)
+        let text = Vec.filled<u8>(n, 0)
+        let _ = Sys.copy_bytes(mut text, why, n)
+        say(REFUSED_START, std.text.from_utf8_lossy(text))
+        return 0
+    }
+    let words = Sys.malloc(8 * WORDS)
+    if words == 0 { return 0 }
+    for i in 0..WORDS { put_word(words, i, 0) }
+    words
+}

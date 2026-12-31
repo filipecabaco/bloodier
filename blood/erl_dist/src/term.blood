@@ -1,0 +1,370 @@
+namespace erl_dist
+// Erlang terms, and the external term format they travel in.
+
+/// Any Erlang term.
+@derive(Eq, Show)
+pub enum Term {
+    Int(i64),
+    /// An integer that an `i64` cannot hold: its bytes, lowest first.
+    Big { negative: bool, bytes: Vec<u8> },
+    Float(f64),
+    Atom(str),
+    Binary(Vec<u8>),
+    /// A bitstring. Only the first `last` bits of its last byte count.
+    Bits { bytes: Vec<u8>, last: u8 },
+    List(Vec<Term>),
+    /// A list that ends in something else than an empty list.
+    Improper { items: Vec<Term>, tail: Term },
+    Tuple(Vec<Term>),
+    Map(Vec<(Term, Term)>),
+    Pid(Pid),
+    Port(PortId),
+    Ref(Ref),
+    /// A function, as it came. It can be sent back, but not called.
+    Fun(Vec<u8>),
+}
+
+@derive(Eq, Show)
+pub struct Pid { node: str, id: u32, serial: u32, creation: u32 }
+@derive(Eq, Show)
+pub struct PortId { node: str, id: u64, creation: u32 }
+@derive(Eq, Show)
+pub struct Ref { node: str, creation: u32, words: Vec<u32> }
+
+/// What came is not a term, or holds something this package does not read.
+@derive(Eq, Show, Copy)
+pub struct BadTerm { at: u64 }
+
+// -- making and reading terms ------------------------------------------------
+
+pub fn atom(name: str) -> Term { .Atom(name.clone()) }
+/// A string of Elixir, which is a binary.
+pub fn text(s: str) -> Term { .Binary(std.bytes.of_str(s)) }
+pub fn tuple(move items: Vec<Term>) -> Term { .Tuple(move items) }
+pub fn list(move items: Vec<Term>) -> Term { .List(move items) }
+pub fn bool(b: bool) -> Term { .Atom(if b { "true" } else { "false" }) }
+
+pub fn Term.is_atom(t: Term, name: str) -> bool { if t is .Atom(a) { a == name } else { false } }
+pub fn Term.as_int(t: Term) -> Option<i64> { if t is .Int(n) { .Some(n) } else { .None } }
+pub fn Term.as_text(t: Term) -> Option<str> {
+    if t is .Binary(b) { return try { .Some(std.text.from_utf8_slice(b)?) } catch { std.Malformed { .. } => .None } }
+    .None
+}
+/// The parts of a tuple with `n` of them.
+pub fn Term.as_tuple(t: Term, n: u64) -> Option<Vec<Term>> {
+    if t is .Tuple(items) { if items.len() == n { return .Some(items.clone()) } }
+    .None
+}
+/// The value under an atom in a map.
+pub fn Term.field(t: Term, name: str) -> Option<Term> {
+    if t is .Map(pairs) {
+        for p in pairs { if p.0.is_atom(name) { return .Some(p.1.clone()) } }
+    }
+    .None
+}
+
+// -- writing -----------------------------------------------------------------
+
+/// The external format of a term, with its version byte, as `:erlang.term_to_binary/1` makes it.
+pub fn encode(t: Term) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    encode_into(mut out, t)
+    std.bytes.Bytes.into_vec(move out)
+}
+pub fn encode_into(mut out: std.bytes.Bytes, t: Term) {
+    out.push_byte(131)
+    put(mut out, t)
+}
+
+priv fn put(mut out: std.bytes.Bytes, t: Term) {
+    match t {
+        .Int(n) => put_int(mut out, n)
+        .Big { negative, bytes } => put_big(mut out, negative, bytes)
+        .Float(f) => {
+            out.push_byte(70)
+            out.push_u64_be(std.f64.to_bits(f))
+        }
+        .Atom(name) => put_atom(mut out, name)
+        .Binary(b) => {
+            head(mut out, 109, b.len())
+            out.push_bytes(b)
+        }
+        .Bits { bytes, last } => {
+            head(mut out, 77, bytes.len())
+            out.push_byte(last)
+            out.push_bytes(bytes)
+        }
+        .List(items) => {
+            if items.len() > 0 { put_all(mut out, 108, items) }
+            out.push_byte(106)
+        }
+        .Improper { items, tail } => {
+            put_all(mut out, 108, items)
+            put(mut out, tail)
+        }
+        .Tuple(items) => {
+            if items.len() < 256 {
+                out.push_byte(104)
+                out.push_byte(items.len().to_u8())
+                for i in items { put(mut out, i) }
+            } else { put_all(mut out, 105, items) }
+        }
+        .Map(pairs) => {
+            head(mut out, 116, pairs.len())
+            for p in pairs {
+                put(mut out, p.0)
+                put(mut out, p.1)
+            }
+        }
+        .Pid(p) => {
+            out.push_byte(88)
+            put_atom(mut out, p.node)
+            out.push_u32_be(p.id)
+            out.push_u32_be(p.serial)
+            out.push_u32_be(p.creation)
+        }
+        .Port(p) => {
+            out.push_byte(120)
+            put_atom(mut out, p.node)
+            out.push_u64_be(p.id)
+            out.push_u32_be(p.creation)
+        }
+        .Ref(r) => {
+            out.push_byte(90)
+            out.push_u16_be(r.words.len().to_u16())
+            put_atom(mut out, r.node)
+            out.push_u32_be(r.creation)
+            for w in r.words { out.push_u32_be(w) }
+        }
+        .Fun(raw) => out.push_bytes(raw)
+    }
+}
+priv fn head(mut out: std.bytes.Bytes, tag: u8, n: u64) {
+    out.push_byte(tag)
+    out.push_u32_be(n.to_u32())
+}
+priv fn put_all(mut out: std.bytes.Bytes, tag: u8, items: [Term]) {
+    head(mut out, tag, items.len())
+    for i in items { put(mut out, i) }
+}
+priv fn put_atom(mut out: std.bytes.Bytes, name: str) {
+    if name.len() < 256 {
+        out.push_byte(119)
+        out.push_byte(name.len().to_u8())
+    } else {
+        out.push_byte(118)
+        out.push_u16_be(name.len().to_u16())
+    }
+    out.push_str(name)
+}
+priv fn put_int(mut out: std.bytes.Bytes, n: i64) {
+    if n >= 0 && n < 256 {
+        out.push_byte(97)
+        out.push_byte(n.to_u8())
+    } else if n >= -2147483648 && n <= 2147483647 {
+        out.push_byte(98)
+        out.push_u32_be((n & 0xFFFFFFFF).to_u32())
+    } else {
+        let left: u64 = if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() }
+        let bytes: Vec<u8> = []
+        while left > 0 {
+            bytes.push((left & 255).to_u8())
+            left = left >> 8
+        }
+        put_big(mut out, n < 0, bytes)
+    }
+}
+priv fn put_big(mut out: std.bytes.Bytes, negative: bool, bytes: [u8]) {
+    if bytes.len() < 256 {
+        out.push_byte(110)
+        out.push_byte(bytes.len().to_u8())
+    } else { head(mut out, 111, bytes.len()) }
+    out.push_byte(if negative { 1 } else { 0 })
+    out.push_bytes(bytes)
+}
+
+// -- reading -----------------------------------------------------------------
+
+/// How many levels of lists, tuples and maps a term may have, so that one made to be deep
+/// cannot use up the stack.
+pub const MAX_DEPTH: u64 = 1000
+
+/// The term that `data` holds, and nothing after it.
+pub fn decode(data: [u8]) -> Term fails { BadTerm } {
+    let at: u64 = 0
+    let t = decode_at(data, mut at)?
+    if at != data.len() { fail BadTerm { at } }
+    t
+}
+/// The term that starts at `at`, which moves to what follows.
+pub fn decode_at(data: [u8], mut at: u64) -> Term fails { BadTerm } {
+    if number(data, mut at, 1)? != 131 { fail BadTerm { at: at - 1 } }
+    get(data, mut at, MAX_DEPTH)?
+}
+
+priv fn get(b: [u8], mut at: u64, depth: u64) -> Term fails { BadTerm } {
+    if depth == 0 { fail BadTerm { at } }
+    let start = at
+    match number(b, mut at, 1)? {
+        97 => .Int(number(b, mut at, 1)?.to_i64())
+        98 => {
+            let n = number(b, mut at, 4)?.to_i64()
+            .Int(if n > 2147483647 { n - 4294967296 } else { n })
+        }
+        70 => .Float(std.f64.from_bits(number(b, mut at, 8)?))
+        110 => big(b, mut at, 1)?
+        111 => big(b, mut at, 4)?
+        100 | 118 | 115 | 119 => {
+            at = start
+            .Atom(name(b, mut at)?)
+        }
+        106 => .List([])
+        // A list of small integers.
+        107 => {
+            let n = number(b, mut at, 2)?
+            .List([.Int(x.to_i64()) for x in raw(b, mut at, n)?])
+        }
+        109 => {
+            let n = number(b, mut at, 4)?
+            .Binary(raw(b, mut at, n)?)
+        }
+        77 => {
+            let n = number(b, mut at, 4)?
+            let last = number(b, mut at, 1)?
+            .Bits { bytes: raw(b, mut at, n)?, last: last.to_u8() }
+        }
+        104 => {
+            let n = number(b, mut at, 1)?
+            .Tuple(many(b, mut at, n, depth)?)
+        }
+        105 => {
+            let n = number(b, mut at, 4)?
+            .Tuple(many(b, mut at, n, depth)?)
+        }
+        108 => {
+            let n = number(b, mut at, 4)?
+            let items = many(b, mut at, n, depth)?
+            let tail = get(b, mut at, depth - 1)?
+            if tail is .List(more) { if more.len() == 0 { return .List(move items) } }
+            .Improper { items: move items, tail: move tail }
+        }
+        116 => {
+            let n = number(b, mut at, 4)?
+            // Each pair takes two bytes or more, so a false size cannot make us allocate.
+            room(b, at, n * 2)?
+            let pairs: Vec<(Term, Term)> = []
+            for _ in 0..n {
+                let k = get(b, mut at, depth - 1)?
+                let v = get(b, mut at, depth - 1)?
+                pairs.push((move k, move v))
+            }
+            .Map(move pairs)
+        }
+        88 => {
+            let node = name(b, mut at)?
+            let id = word(b, mut at)?
+            let serial = word(b, mut at)?
+            .Pid(Pid { node: move node, id, serial, creation: word(b, mut at)? })
+        }
+        89 => {
+            let node = name(b, mut at)?
+            let id = number(b, mut at, 4)?
+            .Port(PortId { node: move node, id, creation: word(b, mut at)? })
+        }
+        120 => {
+            let node = name(b, mut at)?
+            let id = number(b, mut at, 8)?
+            .Port(PortId { node: move node, id, creation: word(b, mut at)? })
+        }
+        90 => {
+            let n = number(b, mut at, 2)?
+            let node = name(b, mut at)?
+            let creation = word(b, mut at)?
+            let words: Vec<u32> = []
+            for _ in 0..n { words.push(word(b, mut at)?) }
+            .Ref(Ref { node: move node, creation, words: move words })
+        }
+        // A function made on some node, whose size comes first, and one named by its module.
+        112 => {
+            let n = number(b, mut at, 4)?
+            if n < 4 { fail BadTerm { at: start } }
+            raw(b, mut at, n - 4)?
+            .Fun(b[start..at].to_vec())
+        }
+        113 => {
+            for _ in 0..3 { get(b, mut at, depth - 1)? }
+            .Fun(b[start..at].to_vec())
+        }
+        _ => fail BadTerm { at: start }
+    }
+}
+priv fn room(b: [u8], at: u64, n: u64) fails { BadTerm } { if b.len() - at < n { fail BadTerm { at } } }
+priv fn number(b: [u8], mut at: u64, width: u64) -> u64 fails { BadTerm } {
+    room(b, at, width)?
+    let n: u64 = 0
+    for i in at..at + width { n = (n << 8) | b[i].to_u64() }
+    at += width
+    n
+}
+priv fn word(b: [u8], mut at: u64) -> u32 fails { BadTerm } { number(b, mut at, 4)?.to_u32() }
+priv fn raw(b: [u8], mut at: u64, n: u64) -> Vec<u8> fails { BadTerm } {
+    room(b, at, n)?
+    at += n
+    b[at - n..at].to_vec()
+}
+priv fn many(b: [u8], mut at: u64, n: u64, depth: u64) -> Vec<Term> fails { BadTerm } {
+    room(b, at, n)?
+    let out: Vec<Term> = []
+    for _ in 0..n { out.push(get(b, mut at, depth - 1)?) }
+    out
+}
+priv fn name(b: [u8], mut at: u64) -> str fails { BadTerm } {
+    let start = at
+    let n = match number(b, mut at, 1)? {
+        115 | 119 => number(b, mut at, 1)?
+        100 | 118 => number(b, mut at, 2)?
+        _ => fail BadTerm { at: start }
+    }
+    let bytes = raw(b, mut at, n)?
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail BadTerm { at: start } }
+}
+// What fits an `i64` becomes an `Int`, so that a number has one form only.
+priv fn big(b: [u8], mut at: u64, width: u64) -> Term fails { BadTerm } {
+    let n = number(b, mut at, width)?
+    let negative = number(b, mut at, 1)? != 0
+    let bytes = raw(b, mut at, n)?
+    if n <= 8 {
+        let v: u64 = 0
+        for i in 0..n { v = v | (bytes[i].to_u64() << (8 * i)) }
+        if v <= 9223372036854775807 { return .Int(if negative { -v.to_i64() } else { v.to_i64() }) }
+        if negative && v == 9223372036854775808 { return .Int(std.i64.MIN) }
+    }
+    .Big { negative, bytes: move bytes }
+}
+
+test "terms come back as they went" {
+    let r = Ref { node: "a@b", creation: 7, words: [1, 2, 3] }
+    let all: Vec<Term> = [
+        .Int(0), .Int(255), .Int(256), .Int(-1), .Int(2147483648), .Int(-2147483649), .Int(std.i64.MIN), .Int(std.i64.MAX),
+        .Big { negative: true, bytes: [0, 0, 0, 0, 0, 0, 0, 0, 1] }, .Float(1.5), .Atom("ok"), .Atom("é"),
+        .Binary([1, 2]), .Bits { bytes: [128], last: 1 }, .List([]), .List([.Int(1), .Atom("x")]),
+        .Improper { items: [.Int(1)], tail: .Int(2) }, .Tuple([]), .Map([(.Atom("a"), .Int(1))]),
+        .Pid(Pid { node: "a@b", id: 1, serial: 2, creation: 3 }), .Port(PortId { node: "a@b", id: 9, creation: 3 }), .Ref(move r),
+    ]
+    let out = decode(encode(Term.List(all.clone())))?
+    assert out == Term.List(move all)
+}
+
+test "what is no term is refused, wherever it ends" {
+    let whole = encode(Term.Map([(text("key"), .List([.Int(1), .Float(2.0), .Atom("x")]))]))
+    for n in 0..whole.len() { assert Result.is_err(try decode(whole[0..n])) }
+    // A tuple that says it holds 4 billion terms, one that is too deep, and a compressed one.
+    assert Result.is_err(try decode([131, 105, 255, 255, 255, 255]))
+    let deep: Vec<u8> = [131]
+    for _ in 0..100000 {
+        deep.push(104)
+        deep.push(1)
+    }
+    assert Result.is_err(try decode(deep))
+    assert Result.is_err(try decode([131, 80, 0, 0, 0, 1, 1]))
+}

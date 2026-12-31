@@ -1,0 +1,172 @@
+namespace erl_dist
+// Finds other nodes on the network by itself, in the ways of libcluster: every few seconds each
+// node sends its name to all, and connects to those it hears.
+
+/// How names are sent. All nodes have to use the same way.
+pub enum Gossip {
+    Off,
+    /// As `Cluster.Strategy.Gossip`.
+    Open,
+    /// As `Cluster.Strategy.Gossip` with this `secret:`. It hides the names, but does not prove who sent them.
+    Secret(str),
+    /// As `Cluster.Strategy.AuthenticatedGossip`. Without a secret it uses the cookie.
+    Authenticated(Option<str>),
+}
+
+const PREFIX: str = "heartbeat::"
+/// "LCAG" and the version of the format.
+const HEADER: [u8; 5] = [76, 67, 65, 71, 1]
+/// How far the clocks of two nodes may be apart.
+const MAX_SKEW_MS: i64 = 30_000
+const MAX_PACKET: u64 = 2048
+
+/// The key that both sides make from the secret.
+priv fn gossip_key(g: Gossip, cookie: str) -> Vec<u8> {
+    match g {
+        .Off | .Open => []
+        .Secret(s) => std.crypto.sha256(std.bytes.of_str(s)).to_vec()
+        .Authenticated(s) => {
+            let first = std.crypto.hmac_sha256(std.bytes.of_str("libcluster authenticated gossip v1"), std.bytes.of_str(s ?? cookie))
+            let info = std.bytes.of_str("aes-256-gcm")
+            info.push(1)
+            std.crypto.hmac_sha256(first, info).to_vec()
+        }
+    }
+}
+
+/// The packet that tells others about `name`. `nonce` is 16 random bytes.
+priv fn heartbeat(g: Gossip, key: [u8], name: str, now_ms: i64, nonce: [u8]) -> Vec<u8> {
+    let plain = std.bytes.of_str(PREFIX)
+    for b in encode(.Map([(atom("node"), atom(name))])) { plain.push(b) }
+    match g {
+        .Off => []
+        .Open => plain
+        .Secret(_) => {
+            let out = nonce.to_vec()
+            for b in cbc_seal(key, nonce, plain) { out.push(b) }
+            out
+        }
+        .Authenticated(_) => {
+            let text = std.bytes.Bytes.new()
+            text.push_u64_be(now_ms.to_u64())
+            text.push_str(name)
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(HEADER)
+            out.push_bytes(nonce[0..12])
+            try { std.crypto.aes_gcm_seal(key, nonce[0..12], HEADER, text.view_of(), mut out)? } catch { _ => return [] }
+            std.bytes.Bytes.into_vec(move out)
+        }
+    }
+}
+
+/// The name in a packet and, if it is authenticated, when it was sent. Nothing for all that is
+/// not of our kind, since anyone can send here.
+priv fn heard(g: Gossip, key: [u8], packet: [u8]) -> Option<(str, i64)> {
+    let found: Option<(str, i64)> = match g {
+        .Off => .None
+        .Open => name_in(packet)
+        .Secret(_) => {
+            if packet.len() < 32 { return .None }
+            let .Some(plain) = cbc_open(key, packet[0..16], packet[16..packet.len()]) else { return .None }
+            name_in(plain)
+        }
+        .Authenticated(_) => {
+            if packet.len() < 44 || packet[0..5] != HEADER { return .None }
+            let plain = std.bytes.Bytes.new()
+            try { std.crypto.aes_gcm_open(key, packet[5..17], HEADER, packet[17..packet.len()], mut plain)? } catch { _ => return .None }
+            let sent = try { number_at(plain.view_of(), 0, 8)?.to_i64() } catch { BadTerm { .. } => return .None }
+            let name = try { std.text.from_utf8_slice(plain.view_of()[8..plain.len()])? } catch { std.Malformed { .. } => return .None }
+            .Some((move name, sent))
+        }
+    }
+    if found is .Some(f) { if is_node_name(f.0) { return .Some((f.0.clone(), f.1)) } }
+    .None
+}
+fn name_in(plain: [u8]) -> Option<(str, i64)> {
+    let start = std.bytes.of_str(PREFIX)
+    if plain.len() <= start.len() || plain[0..start.len()] != start.view_of() { return .None }
+    let term = try { decode(plain[start.len()..plain.len()])? } catch { BadTerm { .. } => return .None }
+    if term.field("node") is .Some(.Atom(name)) { .Some((name.clone(), 0)) } else { .None }
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Sends our name every few seconds, and gives `hear` the names of others, until it is cancelled.
+priv fn gossip(g: Gossip, group: str, port: u16, me: Local, hear: |str| -> () from {})
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if g is .Off { return }
+    let key = gossip_key(g, me.cookie)
+    let to = try { std.sys.SocketAddr.parse_ip(group, port)? } catch { std.Malformed { .. } => {
+        std.sys.Stdio.eprintln("node: `$group` is no address for gossip")
+        return
+    } }
+    let shared: Option<std.os.Fd> = try { .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))?) } catch { std.sys.IoError { .. } => .None }
+    // Another node on this machine has the port. We still say who we are, and those who hear it connect.
+    if shared.is_none() { std.sys.Stdio.eprintln("node: UDP port $port is taken, so this node sends gossip and hears none") }
+    let fd = match move shared {
+        .Some(fd) => move fd
+        .None => match move (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))) {
+            .Ok(fd) => move fd
+            .Err(e) => { std.sys.Stdio.eprintln("node: no gossip: ${e.kind}"); return }
+        }
+    }
+    let joined = try {
+        let ip = std.sys.Ipv4Addr.parse(group)?
+        if ip.octets()[0] >= 224 && ip.octets()[0] < 240 { std.sys.Net.join_multicast_v4(fd, ip, std.sys.Ipv4Addr.UNSPECIFIED)? }
+        else { std.sys.Net.set_broadcast(fd, true)? }
+        ""
+    } catch { std.sys.IoError { kind, .. } => "$kind", std.Malformed { .. } => "it takes an IPv4 address" }
+    if joined != "" { std.sys.Stdio.eprintln("node: gossip may not work on $group: $joined") }
+    scope {
+        let sender = fork {
+            while true {
+                let nonce = try { std.sys.Random.bytes(16)? } catch { _ => Vec.new<u8>() }
+                if nonce.len() == 16 {
+                    // The network can be away for a while.
+                    let _ = try std.sys.Net.send_to(fd, to, heartbeat(g, key, me.name, now_ms(), nonce))
+                    try { std.tasks.sleep(std.time.millis(1000 + (nonce[0].to_i64() * 12)))? } catch { std.tasks.Cancelled => break }
+                }
+            }
+        }
+        // The newest packet of each node, so that an old one cannot be sent again.
+        let seen: Map<str, i64> = Map.new()
+        let into = std.bytes.Bytes.new()
+        while !std.tasks.CancelToken.is_cancelled(std.tasks.scope_token()) {
+            into.clear()
+            // A packet that is too large is no concern of ours, and neither is a hiccup of the network.
+            try { let _ = std.sys.Net.recv_from(fd, mut into, MAX_PACKET)? } catch { std.sys.IoError { .. } => {
+                try { std.tasks.sleep(std.time.millis(50))? } catch { std.tasks.Cancelled => break }
+                continue
+            } }
+            let .Some((name, sent)) = heard(g, key, into.view_of()) else { continue }
+            if name == me.name { continue }
+            if g is .Authenticated(_) {
+                let now = now_ms()
+                if sent > now + MAX_SKEW_MS || sent < now - MAX_SKEW_MS || sent <= (seen.lookup(name) ?? -1) { continue }
+                if seen.len() > 10_000 { seen = Map.new() }
+                seen.insert(name.clone(), sent)
+            }
+            hear(name)
+        }
+        std.tasks.Task.join_ok(move sender)
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "each way of gossip reads its own packets, with the same secret only" {
+    let nonce: Vec<u8> = Vec.filled(16, 9u8)
+    let ways: Vec<Gossip> = [.Open, .Secret("s"), .Secret("t"), .Authenticated(.None), .Authenticated(.Some("s"))]
+    for i in 0..ways.len() {
+        let a = ways[i]
+        let packet = heartbeat(a, gossip_key(a, "cookie"), "a@b", 1234, nonce)
+        for j in 0..ways.len() {
+            let b = ways[j]
+            let got = heard(b, gossip_key(b, "cookie"), packet)
+            assert got.is_some() == (i == j)
+            if got is .Some(g) { assert g.0 == "a@b" }
+        }
+    }
+}
+test "damaged packets are ignored" {
+    for bad in ["", "heartbeat::", "heartbeat::x", "LCAG"] { assert heard(.Open, [], std.bytes.of_str(bad)).is_none() }
+}

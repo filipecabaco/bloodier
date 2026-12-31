@@ -1,0 +1,168 @@
+namespace bloodier_glue
+// Reading and building terms: the part of the glue that is the same in a NIF and behind a port.
+// `Env` is Erlang's own API in a NIF, see nif.blood, and a stand-in for it in port.blood.
+//
+// Every function takes `env`, which the call got from Erlang, and `k`, the atoms this module uses.
+
+@derive(Copy) struct BadTerm {}
+
+// What a call notes before it traps, or when its result cannot be sent.
+const UNUSABLE: i64 = 1
+const REFUSED: i64 = 2
+
+// -- reading --------------------------------------------------------------------
+
+fn get_int(env: u64, t: u64, bits: u32, mut out: i64) -> bool needs { Env } {
+    if Env.get_int64(env, t, mut out) == 0 { return false }
+    if bits == 64 { return true }
+    let limit: i64 = 1i64 << (bits - 1).to_i64()
+    out >= -limit && out < limit
+}
+fn get_uint(env: u64, t: u64, bits: u32, mut out: u64) -> bool needs { Env } {
+    if Env.get_uint64(env, t, mut out) == 0 { return false }
+    bits == 64 || out >> bits == 0
+}
+fn get_f64(env: u64, t: u64, mut out: f64) -> bool needs { Env } { Env.get_double(env, t, mut out) != 0 }
+/// Refuses what would become infinity.
+fn get_f32(env: u64, t: u64, mut out: f64) -> bool needs { Env } {
+    Env.get_double(env, t, mut out) != 0 && out.to_f32().is_finite()
+}
+fn get_bool(k: Atoms, t: u64, mut out: bool) -> bool {
+    out = t == k.a_true
+    out || t == k.a_false
+}
+fn get_bytes(env: u64, t: u64) -> Vec<u8> needs { Env } fails { BadTerm } {
+    let b = no_binary()
+    if !inspect(env, t, mut b) { fail BadTerm {} }
+    let out = Vec.filled<u8>(b.size, 0)
+    if b.size > 0 { copy_out(mut out, 0, b) }
+    out
+}
+/// Checks the bytes, and copies none.
+fn text(move b: Vec<u8>) -> str fails { BadTerm } {
+    std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(move b)) catch { std.Malformed { .. } => fail BadTerm {} }
+}
+/// Blood keeps a short `str` in place of a pointer, so for those no memory is asked for at all.
+fn get_str(env: u64, t: u64) -> str needs { Env } fails { BadTerm } {
+    let b = no_binary()
+    if !inspect(env, t, mut b) { fail BadTerm {} }
+    if b.size > 64 { return text(move get_bytes(env, t)?)? }
+    let short: [u8; 64] = [0; 64]
+    if b.size > 0 { copy_short(mut short, b) }
+    std.text.from_utf8_slice(short[0..b.size]) catch { std.Malformed { .. } => fail BadTerm {} }
+}
+/// The terms in a list.
+fn get_list(env: u64, t: u64) -> Vec<u64> needs { Env } fails { BadTerm } {
+    let out: Vec<u64> = []
+    let (rest, h): (u64, u64) = (t, 0)
+    let next: u64 = 0
+    while Env.get_list_cell(env, rest, mut h, mut next) != 0 {
+        out.push(h)
+        rest = next
+    }
+    if Env.is_empty_list(env, rest) == 0 { fail BadTerm {} }
+    out
+}
+/// Strings in one text, and where each ends. The text is valid and no end is inside a character,
+/// so each string is valid too.
+fn get_texts(env: u64, t: u64) -> (str, Vec<u64>) needs { Env } fails { BadTerm } {
+    let bytes = Vec.filled<u8>(1024, 0)
+    let ends: Vec<u64> = []
+    let (rest, h): (u64, u64) = (t, 0)
+    let next: u64 = 0
+    let to: u64 = 0
+    let b = no_binary()
+    while Env.get_list_cell(env, rest, mut h, mut next) != 0 {
+        if !inspect(env, h, mut b) { fail BadTerm {} }
+        if b.size > bytes.len() - to { more_room(mut bytes, to + b.size) }
+        if b.size > 0 { copy_out(mut bytes, to, b) }
+        to += b.size
+        ends.push(to)
+        rest = next
+    }
+    if Env.is_empty_list(env, rest) == 0 { fail BadTerm {} }
+    bytes.truncate(to)
+    for end in ends { if end < to && bytes[end] & 0xC0 == 0x80 { fail BadTerm {} } }
+    (text(move bytes)?, move ends)
+}
+/// Makes it at least twice as long.
+fn more_room(mut bytes: Vec<u8>, least: u64) { bytes.append_copy(Vec.filled<u8>(std.num.max(bytes.len(), least - bytes.len()), 0)) }
+fn views(all: str, ends: [u64]) -> Vec<view str> {
+    let out = Vec.with_capacity<view str>(ends.len())
+    let from: u64 = 0
+    for to in ends {
+        out.push(all[from..to])
+        from = to
+    }
+    out
+}
+
+// -- building -------------------------------------------------------------------
+
+/// Erlang has no NaN and no infinity, so the call ends in an error, see `unusable`.
+fn f64_term(env: u64, k: Atoms, v: f64) -> u64 needs { Env } {
+    if v.is_finite() { return Env.make_double(env, v) }
+    note(env, k, UNUSABLE)
+    Env.make_double(env, 0.0)
+}
+fn bool_term(k: Atoms, v: bool) -> u64 { if v { k.a_true } else { k.a_false } }
+fn pair(env: u64, a: u64, b: u64) -> u64 needs { Env } {
+    let els: [u64; 2] = [a, b]
+    Env.make_tuple(env, els, 2)
+}
+fn map_term(env: u64, keys: [u64], values: [u64]) -> u64 needs { Env } {
+    let out: u64 = 0
+    if Env.make_map(env, keys, values, keys.len(), mut out) != 0 { return out }
+    // Two keys became one term, which should not happen. The last one stays, as in `Map.put`.
+    out = Env.make_new_map(env)
+    for i in 0..keys.len() {
+        let from = out
+        let _ = Env.make_map_put(env, from, keys[i], values[i], mut out)
+    }
+    out
+}
+
+// -- errors ---------------------------------------------------------------------
+
+fn atom(env: u64, name: str) -> u64 needs { Env } { Env.make_atom(env, name) }
+
+/// The errors that name the call. Elixir words them, and only when asked to.
+fn call_error(env: u64, k: Atoms, error: str, f: u32, keys: [u64], values: [u64]) -> u64 needs { Env } {
+    let (name, arity) = about(f)
+    let ks: Vec<u64> = [atom(env, "__struct__"), atom(env, "__exception__"), atom(env, "module"), atom(env, "function"), atom(env, "arity")]
+    let vs: Vec<u64> = [atom(env, error), k.a_true, atom(env, MODULE), atom(env, name), Env.make_int64(env, arity)]
+    for x in keys { ks.push(x) }
+    for x in values { vs.push(x) }
+    throw(env, k, map_term(env, ks, vs))
+}
+/// Argument `n`, counted from 0, has the wrong type. `returned` is for a function from Elixir
+/// that gave such a result.
+fn wrong(env: u64, k: Atoms, f: u32, n: u32, returned: bool, value: u64) -> u64 needs { Env } {
+    let keys: [u64; 3] = [atom(env, "index"), atom(env, "returned"), atom(env, "value")]
+    let values: [u64; 3] = [Env.make_int64(env, n.to_i64() + 1), bool_term(k, returned), value]
+    call_error(env, k, "Elixir.Bloodier.ArgumentError", f, keys, values)
+}
+fn unusable(env: u64, k: Atoms, f: u32) -> u64 needs { Env } {
+    let (name, arity) = about(f)
+    let text = "$name/$arity returned NaN or infinity, which Elixir floats cannot hold\n  fix: handle that case in Blood, by declaring `fails { .. }` or returning an `Option<f64>`"
+    let keys: [u64; 3] = [atom(env, "__struct__"), atom(env, "__exception__"), atom(env, "message")]
+    let values: [u64; 3] = [atom(env, "Elixir.ArithmeticError"), k.a_true, bytes_term(env, text)]
+    throw(env, k, map_term(env, keys, values))
+}
+/// The call trapped. `text` is "trap: REASON in FUNCTION at PATH:LINE: detail", and its paths
+/// become those of the .ex file.
+fn trapped(env: u64, k: Atoms, f: u32, code: i32, text: str, noted: i64) -> u64 needs { Env } {
+    // A float for Elixir's function that no term can hold.
+    if noted == UNUSABLE { return unusable(env, k, f) }
+    if noted >= REFUSED { return wrong(env, k, f, (noted - REFUSED).to_u32(), true, atom(env, "nil")) }
+    let reason = "trap"
+    let start = text.find("trap: ") ?? text.len()
+    if start < text.len() {
+        let rest = text[start + 6..text.len()]
+        reason = rest[0..rest.find(" ") ?? rest.len()].clone()
+    }
+    let shown = if SOURCE.len() == 0 { text.clone() } else { text.replace(SOURCE, FILE) }
+    let keys: [u64; 3] = [atom(env, "reason"), atom(env, "code"), atom(env, "detail")]
+    let values: [u64; 3] = [atom(env, reason), Env.make_int64(env, code.to_i64()), bytes_term(env, shown)]
+    call_error(env, k, "Elixir.Bloodier.TrapError", f, keys, values)
+}

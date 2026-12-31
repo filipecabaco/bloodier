@@ -1,0 +1,5 @@
+Package {
+    name: "escape"
+    src: "src"
+    ffi: Ffi { common: Link { c_sources: ["c/escape.c"] }, symbols: ["esc_*"] }
+}

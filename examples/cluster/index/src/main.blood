@@ -1,0 +1,66 @@
+namespace index
+// A search index that is a node of an Elixir cluster. It is a program of its own, on a machine of
+// its own, and Elixir talks to it as to any other node.
+
+/// Which documents have a word.
+struct Index { words: Map<str, Vec<i64>>, count: u64 }
+
+fn Index.add(mut index: Index, id: i64, text: str) {
+    for word in std.text.lower(text).split(" ") {
+        let ids = index.words.lookup(word) ?? []
+        if !ids.contains(id) { ids.push(id) }
+        index.words.insert(word.clone(), move ids)
+    }
+    index.count += 1
+}
+
+fn Index.answer(index: Index, request: erl_dist.Term) -> erl_dist.Term {
+    // {:find, word}
+    if request.as_tuple(2) is .Some(r) { if r[0].is_atom("find") { if r[1].as_text() is .Some(word) {
+        let ids = index.words.lookup(std.text.lower(word)) ?? []
+        return erl_dist.list(ids.map({ id => erl_dist.Term.Int(id) }))
+    } } }
+    erl_dist.atom("unknown_request")
+}
+
+/// The process `:index` of this node.
+fn serve(node: erl_dist.Node) needs { std.sys.Stdio } fails { erl_dist.DistError, erl_dist.Stopped } {
+    let index = Index { words: Map.new(), count: 0 }
+    let inbox = node.register("index")?
+    defer node.unregister(move inbox, erl_dist.atom("normal"))
+    node.watch_nodes(inbox)
+    while true {
+        match inbox.receive()? {
+            // GenServer.call({:index, node}, request)
+            .Call { from, request } => node.reply(from, index.answer(request))
+            // GenServer.cast({:index, node}, {:add, id, text})
+            .Cast(message) => if message.as_tuple(3) is .Some(m) { if m[0].is_atom("add") {
+                if m[1].as_int() is .Some(id) { if m[2].as_text() is .Some(text) { index.add(id, text) } }
+            } }
+            // Blood can start to talk too: each Elixir node that joins is told how much is indexed.
+            .NodeUp(name) => {
+                std.sys.Stdio.eprintln("$name joined")
+                let _ = try node.send(erl_dist.named("Elixir.App.Listener", name), erl_dist.tuple([erl_dist.atom("indexed"), .Int(index.count.to_i64())]))
+            }
+            .NodeDown(name) => std.sys.Stdio.eprintln("$name left")
+            _ => {}
+        }
+    }
+}
+
+pub fn main() -> u8 fails { erl_dist.DistError, erl_dist.Stopped } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let node = try {
+            erl_dist.Node.start(erl_dist.Settings {
+                name: "index@${std.sys.Env.var("HOST") ?? "127.0.0.1"}"
+                gossip: .Open
+            })?
+        } catch { e => {
+            std.sys.Stdio.eprintln("cannot start: ${e.message()}")
+            return 1
+        } }
+        defer node.close()
+        let _ = all { serve(node)?, node.serve() }
+        0
+    }
+}

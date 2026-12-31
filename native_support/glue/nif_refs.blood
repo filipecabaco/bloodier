@@ -1,0 +1,135 @@
+namespace bloodier_glue
+// References in a NIF. The values stay in Blood, in stores of many values each, and Erlang holds
+// a [[Held]]. It names the library that made the value, so after a recompile old references are
+// refused, and still freed. Threads that make references at once mostly use different stores.
+//
+// All that read one value from its store take turns. So once enough reads came from other
+// threads, each of those gets the value in the store of its own, and `near` says where.
+
+shareable extern service Refs {
+    fn open_type(env: u64, module: u64, name: std.ffi.CStr, dtor: std.ffi.CFn<u64>, flags: i32, tried: u64) -> u64 = "enif_open_resource_type"
+    fn alloc(kind: u64, n: u64) -> u64 = "enif_alloc_resource"
+    fn release(obj: u64) -> () = "enif_release_resource"
+    fn make(env: u64, obj: u64) -> u64 = "enif_make_resource"
+    fn get(env: u64, t: u64, kind: u64, mut obj: u64) -> i32 = "enif_get_resource"
+    fn key_create(name: std.ffi.CStr, mut key: i32) -> i32 = "enif_tsd_key_create"
+    fn key_get(key: i32) -> u64 = "enif_tsd_get"
+    fn key_set(key: i32, v: u64) -> () = "enif_tsd_set"
+    fn mutex(name: std.ffi.CStr) -> u64 = "enif_mutex_create"
+    fn lock(mutex: u64) -> () = "enif_mutex_lock"
+    fn try_lock(mutex: u64) -> i32 = "enif_mutex_trylock"
+    fn unlock(mutex: u64) -> () = "enif_mutex_unlock"
+    fn put(to: u64, held: Held, n: u64) -> u64 = "memcpy"
+    fn read(mut held: Held, from: u64, n: u64) -> u64 = "memcpy"
+}
+@repr(C) @derive(Copy) pub struct Held {
+    /// The atoms of the library that made it, which nothing else has.
+    maker: u64
+    /// Drops a value of this type.
+    drop: u64
+    kind: u64, home: u64, shard: u64, key: u64
+}
+const SHARDS: u64 = 64
+const FAR: u32 = 64
+
+/// About one reference, in the store of one thread: `key` is where the value is there, plus one.
+/// The thread that made the value counts reads by others in `count`, and has them in `where`.
+@derive(Copy) struct Near { key: u64, count: u32, where: u64 }
+
+const NEAR: std.hot.BoxKey<Map<u64, Near>> = std.hot.box_key<Map<u64, Near>>()
+const COUNT: std.hot.BoxKey<u64> = std.hot.box_key<u64>()
+
+/// The number of this thread, which says what store it uses.
+fn my_shard(k: Atoms) -> u64 needs { Refs } {
+    let mine = Refs.key_get(k.thread_key)
+    if mine != 0 { return mine % SHARDS }
+    let next = leased<u64, u64>(k.threads, COUNT) { mut n =>
+        n += 1
+        n
+    }
+    Refs.key_set(k.thread_key, next)
+    next % SHARDS
+}
+fn held_make(env: u64, k: Atoms, held: Held) -> u64 needs { Refs } {
+    let obj = Refs.alloc(k.held_type, std.mem.size_of<Held>())
+    let _ = Refs.put(obj, held, std.mem.size_of<Held>())
+    let t = Refs.make(env, obj)
+    Refs.release(obj)
+    t
+}
+fn no_held() -> Held { Held { maker: 0, drop: 0, kind: 0, home: 0, shard: 0, key: 0 } }
+
+/// Finds where the value of a reference is for this thread. Answers whether the term is one of
+/// this library and type.
+fn held_get(env: u64, k: Atoms, t: u64, kind: u64, shards: [u64], mut shard: u64, mut key: u64, spreads: bool, spread: |u64, u64, u64| -> u64) -> bool needs { Refs } {
+    let obj: u64 = 0
+    if Refs.get(env, t, k.held_type, mut obj) == 0 { return false }
+    let held = no_held()
+    let _ = Refs.read(mut held, obj, std.mem.size_of<Held>())
+    if held.maker != k.me || held.kind != kind { return false }
+    shard = held.shard
+    key = held.key
+    if !spreads { return true }
+    let me = my_shard(k)
+    if me == held.home { return true }
+    let here = near_key(k, me, obj)
+    if here == 0 {
+        let far = leased<Map<u64, Near>, u32>(k.near[held.home], NEAR) { mut all =>
+            let n = all.get(obj) ?? Near { key: 0, count: 0, where: 0 }
+            n.count = std.num.min(n.count + 1, FAR)
+            all.insert(obj, n)
+            n.count
+        }
+        if far < FAR { return true }
+        let fresh = spread(held.shard, held.key, shards[me]) + 1
+        // Another thread with the same number may have been first.
+        here = leased<Map<u64, Near>, u64>(k.near[me], NEAR) { mut all =>
+            let n = all.get(obj) ?? Near { key: fresh, count: 0, where: 0 }
+            all.insert(obj, n)
+            n.key
+        }
+        leased<Map<u64, Near>, ()>(k.near[held.home], NEAR) { mut all =>
+            let n = all.get(obj) ?? Near { key: 0, count: FAR, where: 0 }
+            n.where = n.where | 1u64 << me
+            all.insert(obj, n)
+        }
+        if here != fresh {
+            shard = shards[me]
+            key = here - 1
+            return true
+        }
+    }
+    shard = shards[me]
+    key = here - 1
+    true
+}
+fn near_key(k: Atoms, me: u64, obj: u64) -> u64 {
+    leased<Map<u64, Near>, u64>(k.near[me], NEAR) { mut all => match all.lookup(obj) { .Some(n) => n.key, .None => 0 } }
+}
+/// Erlang dropped the last reference. `gone` drops the value from one store.
+fn held_drop(k: Atoms, obj: u64, held: Held, shards: [u64], gone: |u64, u64| -> ()) {
+    let where = leased<Map<u64, Near>, u64>(k.near[held.home], NEAR) { mut all =>
+        let n = all.get(obj) ?? Near { key: 0, count: 0, where: 0 }
+        let _ = all.remove(obj)
+        n.where
+    }
+    for i in 0..SHARDS {
+        if where >> i & 1 == 0 { continue }
+        let key = leased<Map<u64, Near>, u64>(k.near[i], NEAR) { mut all =>
+            let n = all.get(obj) ?? Near { key: 0, count: 0, where: 0 }
+            let _ = all.remove(obj)
+            n.key
+        }
+        if key != 0 { gone(shards[i], key - 1) }
+    }
+    gone(held.shard, held.key)
+}
+fn refs_open(env: u64, mut k: Atoms) -> bool needs { Env, Refs, Glue } {
+    k.held_type = Refs.open_type(env, 0, c"bloodier 3", Glue.at_dtor(), 3, 0)
+    if k.held_type == 0 { return false }
+    if k.many != 0 { return true }
+    k.many = Refs.mutex(c"bloodier")
+    k.threads = std.hot.box_new_shared<u64>(0)
+    for i in 0..SHARDS { k.near[i] = std.hot.box_new_shared<Map<u64, Near>>(Map.new()) }
+    k.many != 0 && Refs.key_create(c"bloodier", mut k.thread_key) == 0
+}

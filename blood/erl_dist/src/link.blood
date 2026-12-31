@@ -1,0 +1,122 @@
+namespace erl_dist
+// Sockets to other nodes: addresses, epmd, and the handshake.
+
+const DIAL_SECONDS: i64 = 7
+/// The largest frame that is read, so that a size alone cannot fill the memory.
+pub const MAX_FRAME: u64 = 256_000_000
+
+priv fn io(e: std.sys.IoError) -> DistError { .Io("${e.kind} ${e.path}") }
+
+/// Where a node is: `name@host`, or `name@host:port` to go there without asking epmd.
+pub struct Address { node: str, short: str, host: str, port: Option<u16> }
+pub fn Address.parse(text: str) -> Address fails { DistError } {
+    let .Some(at) = find(text, "@") else { fail .Protocol("a node is called name@host, not `$text`") }
+    let host = text[at + 1..text.len()].clone()
+    let port: Option<u16> = .None
+    if find(host, ":") is .Some(colon) {
+        port = .Some(port_number(host[colon + 1..host.len()])?)
+        host = host[0..colon].clone()
+    }
+    let node = "${text[0..at]}@$host"
+    if !is_node_name(node) { fail .Protocol("a node is called name@host, not `$text`") }
+    Address { node: move node, short: text[0..at].clone(), host: move host, port }
+}
+priv fn port_number(digits: str) -> u16 fails { DistError } {
+    let n = try { std.num.parse_u64(digits)? } catch { _ => fail .Protocol("`$digits` is no port") }
+    if n == 0 || n > 65535 { fail .Protocol("`$digits` is no port") }
+    n.to_u16()
+}
+
+priv fn open(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { DistError } {
+    let hosts = try { std.sys.Dns.resolve(host)? } catch { _ => fail .UnknownHost(host.clone()) }
+    let addresses = try { std.sys.SocketAddr.from_dns(hosts, port)? } catch { _ => fail .UnknownHost(host.clone()) }
+    let last = DistError.UnknownHost(host.clone())
+    for a in addresses {
+        try { return std.sys.Net.connect(a, .Some(std.os.Timespec { sec: DIAL_SECONDS, nsec: 0 }))? } catch { e => last = io(e) }
+    }
+    fail move last
+}
+
+/// Reads until `into` holds `n` bytes.
+priv fn read_to(fd: std.os.Fd, mut into: std.bytes.Bytes, n: u64) needs { std.sys.Net } fails { DistError } {
+    while into.len() < n {
+        let got = try { std.sys.Net.recv_upto(fd, mut into, n - into.len())? } catch { e => fail io(e) }
+        if got == 0 { fail .Closed }
+    }
+}
+priv fn write(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { DistError } {
+    try { std.sys.Net.send(fd, bytes)? } catch { e => fail io(e) }
+}
+
+/// Waits for the next frame, and returns what is in it without its size. `buf` is only there to be reused.
+priv fn next_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Net } fails { DistError } {
+    buf.clear()
+    read_to(fd, mut buf, 4)?
+    let n = try { number_at(buf.view_of(), 0, 4)? } catch { BadTerm { .. } => 0 }
+    if n > MAX_FRAME { fail .Protocol("a frame of $n bytes") }
+    buf.clear()
+    read_to(fd, mut buf, n)?
+    let out = buf.view_of().to_vec()
+    // One large message must not keep its memory for good.
+    if n > 1_000_000 { buf = std.bytes.Bytes.new() }
+    out
+}
+
+// -- the handshake -----------------------------------------------------------
+
+priv fn send_short(fd: std.os.Fd, body: [u8]) needs { std.sys.Net } fails { DistError } {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(body.len().to_u16())
+    out.push_bytes(body)
+    write(fd, out.view_of())?
+}
+priv fn read_short(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { DistError } {
+    let head = std.bytes.Bytes.new()
+    read_to(fd, mut head, 2)?
+    let body = std.bytes.Bytes.new()
+    read_to(fd, mut body, (head.byte(0).to_u64() << 8) | head.byte(1).to_u64())?
+    std.bytes.Bytes.into_vec(move body)
+}
+/// A status, such as `ok`, `nok` or `alive`.
+priv fn send_status(fd: std.os.Fd, what: str) needs { std.sys.Net } fails { DistError } { send_short(fd, std.bytes.of_str("s$what"))? }
+priv fn read_status(fd: std.os.Fd) -> str needs { std.sys.Net } fails { DistError } {
+    let text = std.text.from_utf8_lossy(read_short(fd)?)
+    if !text.starts_with("s") { fail .Protocol("a status was expected") }
+    text[1..text.len()].clone()
+}
+
+/// The part of the side that dialled, after the status.
+priv fn prove(me: Local, fd: std.os.Fd, wanted: str) needs { std.sys.Net, std.sys.Random } fails { DistError } {
+    let peer = read_greeting(read_short(fd)?, true)?
+    if peer.name != wanted { fail .Refused("the node there is ${peer.name}, not $wanted") }
+    let challenge = random()?
+    let reply = std.bytes.Bytes.new()
+    reply.push_byte(114)
+    reply.push_u32_be(challenge)
+    reply.push_bytes(digest(me.cookie, peer.challenge))
+    send_short(fd, reply.view_of())?
+    // A node with another cookie closes the connection here.
+    let proof = try { read_short(fd)? } catch { DistError.Closed => fail .Refused("$wanted has another cookie"), _ => ? }
+    if !proves(proof, 97, 1, digest(me.cookie, challenge)) { fail .Refused("$wanted has another cookie") }
+}
+/// The part of the side that was dialled, after the status.
+priv fn check(me: Local, fd: std.os.Fd, peer: str) needs { std.sys.Net, std.sys.Random } fails { DistError } {
+    let challenge = random()?
+    send_short(fd, greeting(me, .Some(challenge)))?
+    let answer = read_short(fd)?
+    if !proves(answer, 114, 5, digest(me.cookie, challenge)) { fail .Refused("$peer has another cookie") }
+    let theirs = try { number_at(answer, 1, 4)?.to_u32() } catch { BadTerm { .. } => 0 }
+    let proof: Vec<u8> = [97]
+    for b in digest(me.cookie, theirs) { proof.push(b) }
+    send_short(fd, proof)?
+}
+priv fn proves(message: [u8], kind: u8, at: u64, expected: [u8]) -> bool {
+    message.len() == at + 16 && message[0] == kind && std.crypto.ct_eq(message[at..at + 16], expected)
+}
+
+test "addresses" {
+    let a = Address.parse("app@db.local:9001")?
+    assert a.node == "app@db.local" && a.short == "app" && a.port == .Some(9001)
+    assert Address.parse("app@host")?.port == .None
+    for bad in ["app", "@host", "app@", "app@host:0", "app@host:x", "app@host:70000"] { assert Result.is_err(try Address.parse(bad)) }
+}

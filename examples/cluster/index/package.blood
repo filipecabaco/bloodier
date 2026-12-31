@@ -1,0 +1,10 @@
+Package {
+    name: "index"
+    src: "src"
+    deps: [Dep {
+        name: "erl_dist"
+        source: .Git { url: "https://github.com/filipecabaco/bloodier.git", branch: "main", path: "blood/erl_dist" }
+        caps: [.Net, .Clock, .Random, .Scheduler, .Stdio, .Env, .Fs, .Process]
+    }]
+    caps: [.Net, .Clock, .Random, .Scheduler, .Stdio, .Env, .Fs, .Process]
+}

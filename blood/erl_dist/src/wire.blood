@@ -1,0 +1,269 @@
+namespace erl_dist
+// What goes over the wire, without the wire: handshake messages and frames.
+
+/// What went wrong between this node and another.
+@derive(Show)
+pub enum DistError {
+    Io(str),
+    /// The host name leads nowhere.
+    UnknownHost(str),
+    /// The host answers, but its epmd does not know such a node.
+    UnknownNode(str),
+    /// The other node said no, or one side has the wrong cookie.
+    Refused(str),
+    /// The other side does not speak this protocol, or an older one.
+    Protocol(str),
+    /// The other node closed the connection.
+    Closed,
+    /// There is no connection to that node now.
+    NotConnected(str),
+    /// The process that was called has ended, or never was. The reason is that of Erlang.
+    Down(Term),
+    /// The answer did not come in time.
+    Timeout,
+}
+/// What went wrong, for people.
+pub fn DistError.message(e: DistError) -> str {
+    match e {
+        .Io(why) | .Refused(why) | .Protocol(why) => why.clone()
+        .UnknownHost(host) => "no host is called $host"
+        .UnknownNode(name) => "the epmd there does not know $name"
+        .Closed => "the other node closed the connection"
+        .NotConnected(name) => "no connection to $name"
+        .Down(reason) => "the process has ended: $reason"
+        .Timeout => "no answer in time"
+    }
+}
+
+// The names and values are those of kernel's dist.hrl.
+const PUBLISHED: u64 = 0x1
+const EXTENDED_REFERENCES: u64 = 0x4
+const DIST_MONITOR: u64 = 0x8
+const FUN_TAGS: u64 = 0x10
+const DIST_MONITOR_NAME: u64 = 0x20
+const NEW_FUN_TAGS: u64 = 0x80
+const EXTENDED_PIDS_PORTS: u64 = 0x100
+const EXPORT_PTR_TAG: u64 = 0x200
+const BIT_BINARIES: u64 = 0x400
+const NEW_FLOATS: u64 = 0x800
+const SMALL_ATOM_TAGS: u64 = 0x4000
+const UTF8_ATOMS: u64 = 0x10000
+const MAP_TAG: u64 = 0x20000
+const BIG_CREATION: u64 = 0x40000
+const HANDSHAKE_23: u64 = 0x1000000
+const UNLINK_ID: u64 = 0x2000000
+const MANDATORY_25_DIGEST: u64 = 0x4000000
+const V4_NC: u64 = 0x400000000
+const ALIAS: u64 = 0x800000000
+
+const MANDATORY: u64 = EXTENDED_REFERENCES | FUN_TAGS | NEW_FUN_TAGS | EXTENDED_PIDS_PORTS | EXPORT_PTR_TAG
+    | BIT_BINARIES | NEW_FLOATS | UTF8_ATOMS | MAP_TAG | BIG_CREATION | HANDSHAKE_23
+/// What this package can do. Without `PUBLISHED` the node is hidden: others do not list it
+/// among their nodes, nor connect the rest of their cluster to it.
+const FLAGS: u64 = MANDATORY | MANDATORY_25_DIGEST | DIST_MONITOR | DIST_MONITOR_NAME | SMALL_ATOM_TAGS | UNLINK_ID | V4_NC | ALIAS
+
+/// This node, as others see it.
+pub struct Local {
+    name: str
+    /// The secret that all nodes of a cluster share. It is never sent.
+    priv cookie: str
+    /// Tells this run of the node from an earlier one of the same name.
+    creation: u32
+    visible: bool
+}
+pub fn Local.new(name: str, cookie: str, visible: bool) -> Local needs { std.sys.Random } fails { DistError } {
+    if !is_node_name(name) { fail .Protocol("a node is called name@host, not `$name`") }
+    Local { name: name.clone(), cookie: cookie.clone(), creation: random()? | 1, visible }
+}
+pub fn is_node_name(name: str) -> bool {
+    let parts = name.split("@")
+    parts.len() == 2 && parts[0] != "" && parts[1] != "" && name.len() <= 255
+}
+
+priv fn find(s: str, what: str) -> Option<u64> { try { .Some(s.find(what)?) } catch { std.NotFound => .None } }
+fn random() -> u32 needs { std.sys.Random } fails { DistError } {
+    let b = try { std.sys.Random.bytes(4)? } catch { _ => fail .Io("the system gave no random bytes") }
+    try { number_at(b, 0, 4)?.to_u32() } catch { BadTerm { .. } => 0 }
+}
+fn number_at(b: [u8], at: u64, width: u64) -> u64 fails { BadTerm } {
+    if at + width > b.len() { fail BadTerm { at } }
+    let n: u64 = 0
+    for i in at..at + width { n = (n << 8) | b[i].to_u64() }
+    n
+}
+
+// -- the handshake -----------------------------------------------------------
+
+/// Proves knowledge of the cookie without sending it.
+fn digest(cookie: str, challenge: u32) -> Vec<u8> { std.crypto.md5(std.bytes.of_str("$cookie$challenge")).to_vec() }
+
+struct Greeting { name: str, flags: u64, creation: u32, challenge: u32 }
+
+/// `N`: who is there. The side that accepts adds its challenge.
+fn greeting(me: Local, challenge: Option<u32>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(78)
+    out.push_u64_be(if me.visible { FLAGS | PUBLISHED } else { FLAGS })
+    if challenge is .Some(c) { out.push_u32_be(c) }
+    out.push_u32_be(me.creation)
+    out.push_u16_be(me.name.len().to_u16())
+    out.push_str(me.name)
+    std.bytes.Bytes.into_vec(move out)
+}
+fn read_greeting(b: [u8], challenged: bool) -> Greeting fails { DistError } {
+    try {
+        if number_at(b, 0, 1)? != 78 { fail DistError.Protocol("the other node is older than OTP 26") }
+        let flags = number_at(b, 1, 8)?
+        let at: u64 = 9
+        let challenge: u32 = 0
+        if challenged {
+            challenge = number_at(b, 9, 4)?.to_u32()
+            at = 13
+        }
+        let creation = number_at(b, at, 4)?.to_u32()
+        let n = number_at(b, at + 4, 2)?
+        if at + 6 + n > b.len() { fail BadTerm { at } }
+        let name = std.text.from_utf8_slice(b[at + 6..at + 6 + n])?
+        // OTP 26 made two of these mandatory, and has the third.
+        let needed = V4_NC | UNLINK_ID | ALIAS
+        if flags & needed != needed { fail DistError.Protocol("$name is older than OTP 26") }
+        Greeting { name: move name, flags, creation, challenge }
+    } catch {
+        BadTerm { .. } => fail DistError.Protocol("a handshake message is too short")
+        std.Malformed { .. } => fail DistError.Protocol("the name of the other node is not UTF-8")
+        _ => ?
+    }
+}
+
+// -- frames ------------------------------------------------------------------
+
+/// Says that this side is still there, when it has nothing else to say.
+pub const TICK: [u8; 4] = [0, 0, 0, 0]
+
+/// A control message, and what it carries.
+pub fn frame(control: Term, payload: Option<Term>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0)
+    out.push_byte(112)
+    encode_into(mut out, control)
+    if payload is .Some(t) { encode_into(mut out, t) }
+    out.put_u32_be(0, (out.len() - 4).to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+fn no_one() -> Term { .Atom("") }
+/// The frame with a message: to a process, to a name, or to an alias.
+pub fn message_to(me: Local, to: Term, message: Term) -> Vec<u8> {
+    let nobody = Pid { node: me.name.clone(), id: 0, serial: 0, creation: me.creation }
+    let control: Vec<Term> = match to {
+        .Atom(_) => [.Int(6), .Pid(move nobody), no_one(), to.clone()]
+        .Ref(_) => [.Int(33), .Pid(move nobody), to.clone()]
+        _ => [.Int(2), no_one(), to.clone()]
+    }
+    frame(.Tuple(move control), .Some(message.clone()))
+}
+
+/// What another node wants from this one.
+@derive(Show)
+pub enum Event {
+    /// A message. `to` is one of our names or processes.
+    Message { to: Term, message: Term },
+    /// A process that we monitor has ended.
+    Down { reference: Ref, reason: Term },
+    /// One of our processes was told to stop, or was linked to one that did.
+    Exit { from: Term, to: Term, reason: Term },
+    /// `from` wants to hear when one of ours ends. Without a reference it is a link.
+    Watch { from: Term, to: Term, reference: Option<Ref> },
+    /// It no longer does, or has ended itself.
+    Unwatch { from: Term, reference: Option<Ref> },
+    /// Nothing for the program, but the frame may have to go back.
+    Other(Option<Vec<u8>>),
+}
+/// The event in a frame, without its size.
+pub fn read_frame(me: Local, b: [u8]) -> Event fails { DistError } {
+    if b.len() == 0 { return .Other(.Some(TICK.to_vec())) }
+    if b[0] != 112 { fail .Protocol("a frame of a kind that was not agreed on") }
+    let at: u64 = 1
+    let control = try { decode_at(b, mut at)? } catch { BadTerm { .. } => fail .Protocol("a control message is damaged") }
+    let .Tuple(c) = move control else { fail .Protocol("a control message is no tuple") }
+    let payload: Term = .List([])
+    if at < b.len() {
+        payload = try { decode_at(b, mut at)? } catch { BadTerm { .. } => fail .Protocol("a message holds a term that cannot be read") }
+    }
+    let op = if c.len() > 0 { c[0].as_int() ?? 0 } else { 0 }
+    match (op, c.len()) {
+        (1, 3) => .Watch { from: c[1].clone(), to: c[2].clone(), reference: .None }
+        (2, 3) | (33, 3) => .Message { to: c[2].clone(), message: move payload }
+        (6, 4) => {
+            if c[3].is_atom("net_kernel") { return .Other(pong(me, payload)) }
+            .Message { to: c[3].clone(), message: move payload }
+        }
+        (3, 4) | (8, 4) => .Exit { from: c[1].clone(), to: c[2].clone(), reason: c[3].clone() }
+        (19, 4) => {
+            let .Ref(reference) = c[3] else { return .Other(.None) }
+            // It runs as long as this node does.
+            if c[2].is_atom("net_kernel") { return .Other(.None) }
+            .Watch { from: c[1].clone(), to: c[2].clone(), reference: .Some(reference.clone()) }
+        }
+        (20, 4) => {
+            let .Ref(reference) = c[3] else { return .Other(.None) }
+            .Unwatch { from: c[1].clone(), reference: .Some(reference.clone()) }
+        }
+        (21, 5) => {
+            let .Ref(reference) = c[3] else { return .Other(.None) }
+            .Down { reference: reference.clone(), reason: c[4].clone() }
+        }
+        // An unlink is confirmed. The answer names both processes the other way round.
+        (35, 4) => .Unwatch { from: c[2].clone(), reference: .None }
+        _ => .Other(.None)
+    }
+}
+/// What goes back for an unlink, which [[read_frame]] gives as an `.Unwatch` without a reference.
+pub fn unlinked(b: [u8]) -> Option<Vec<u8>> {
+    let at: u64 = 1
+    let control = try { decode_at(b, mut at)? } catch { BadTerm { .. } => return .None }
+    let .Some(c) = control.as_tuple(4) else { return .None }
+    if c[0].as_int() != .Some(35) { return .None }
+    .Some(frame(.Tuple([.Int(36), c[1].clone(), c[3].clone(), c[2].clone()]), .None))
+}
+/// Tells who watches one of ours that it has ended.
+pub fn ended(who: Term, watcher: Term, reference: Option<Ref>, reason: Term) -> Vec<u8> {
+    match reference {
+        .Some(r) => frame(.Tuple([.Int(21), who.clone(), watcher.clone(), .Ref(r.clone()), reason.clone()]), .None)
+        .None => frame(.Tuple([.Int(3), who.clone(), watcher.clone(), reason.clone()]), .None)
+    }
+}
+// `Node.ping/1` calls the net_kernel of the other node.
+priv fn pong(me: Local, message: Term) -> Option<Vec<u8>> {
+    let .Some(call) = message.as_tuple(3) else { return .None }
+    let .Some(from) = call[1].as_tuple(2) else { return .None }
+    let .Some(request) = call[2].as_tuple(2) else { return .None }
+    if !call[0].is_atom("$$gen_call") || !request[0].is_atom("is_auth") { return .None }
+    .Some(message_to(me, reply_address(from), .Tuple([from[1].clone(), atom("yes")])))
+}
+/// Where the answer to a `GenServer.call/2` goes. `from` is `{pid, tag}`, and the tag can hold an alias.
+pub fn reply_address(from: [Term]) -> Term {
+    if from[1] is .Improper { items, tail } {
+        if items.len() == 1 && items[0].is_atom("alias") { if tail is .Ref(_) { return tail.clone() } }
+    }
+    from[0].clone()
+}
+
+test "the digest is that of Erlang" {
+    // :erlang.md5("secret" <> "12345")
+    assert std.enc.hex_str(digest("secret", 12345)) == "d4047d3e56e6d6d63f7d16b85cd2fa88"
+}
+test "a ping is answered, and a monitor asks for one of ours" {
+    let me = provide { std.sys.Random.Fixed } { Local.new("me@here", "c", false)? }
+    let from = Term.Pid(Pid { node: "a@b", id: 1, serial: 0, creation: 1 })
+    let r = Term.Ref(Ref { node: "a@b", creation: 1, words: [1] })
+    let ping = frame(.Tuple([.Int(6), from.clone(), atom(""), atom("net_kernel")]),
+        .Some(.Tuple([atom("$$gen_call"), .Tuple([from.clone(), r.clone()]), .Tuple([atom("is_auth"), atom("a@b")])])))
+    let .Other(answer) = read_frame(me, ping[4..ping.len()])? else { fail DistError.Closed }
+    assert answer is .Some(_)
+    let m = frame(.Tuple([.Int(19), from.clone(), atom("known"), r.clone()]), .None)
+    assert read_frame(me, m[4..m.len()])? is .Watch { .. }
+}
+test "names of nodes" {
+    assert is_node_name("a@b")
+    for bad in ["a", "@b", "a@", "a@b@c", ""] { assert !is_node_name(bad) }
+}

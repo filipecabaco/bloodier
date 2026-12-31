@@ -1,0 +1,130 @@
+namespace bloodier
+// The Blood side of `refs:`. Added to a workspace when a module keeps values in Blood.
+
+/// Lets a function read a value that Elixir holds a reference to, wherever the reference
+/// was: in a list, a map, a struct. Usable during the call that received it.
+@derive(Copy)
+pub struct Ref<T> { priv shard: u64, priv key: u64 }
+
+/// Like [[Ref]], and can also change the value.
+@derive(Copy)
+pub struct RefMut<T> { priv shard: u64, priv key: u64 }
+
+/// Runs `f` with the value.
+pub fn Ref.with<T: std.Portable + std.Shareable, R>(r: Ref<T>, f: |T| -> R) -> R {
+    let s = plain_share<T>(r.shard, r.key)
+    let out = std.sync.Shared.with(s, |inner| std.sync.Shared.with(inner, f))
+    glue_release(move s)
+    out
+}
+
+/// Runs `f` with the value locked, so that it can change it.
+pub fn RefMut.with<T: std.Portable, R>(r: RefMut<T>, f: |mut T| -> R fails E) -> R fails E {
+    let s = locked_share<T>(r.shard, r.key)
+    defer std.sync.Shared.release_mutex(move s)
+    std.sync.Shared.with_mutex(s, f)?
+}
+
+priv fn plain_share<T: std.Portable + std.Shareable>(shard: u64, key: u64) -> std.sync.Shared<std.sync.Shared<T>> {
+    let .Some(s) = move glue_share<std.sync.Shared<T>>(shard, key, box_key<std.sync.Shared<T>>()) else { return stale() }
+    move s
+}
+priv fn locked_share<T: std.Portable>(shard: u64, key: u64) -> std.sync.Shared<std.sync.Mutex<T>> {
+    let .Some(s) = move glue_share<std.sync.Mutex<T>>(shard, key, box_key<std.sync.Mutex<T>>()) else { return stale() }
+    move s
+}
+
+// The rest is for the code that Bloodier generates.
+
+pub fn glue_ref<T>(shard: u64, key: u64) -> Ref<T> { Ref<T> { shard, key } }
+pub fn glue_ref_mut<T>(shard: u64, key: u64) -> RefMut<T> { RefMut<T> { shard, key } }
+
+/// Another share of a value the call was lent, to hand back as a new reference.
+pub fn glue_again<T: std.Portable + std.Shareable>(r: Ref<T>) -> std.sync.Shared<std.sync.Shared<T>> {
+    let s = plain_share<T>(r.shard, r.key)
+    let again = glue_apart(s)
+    glue_release(move s)
+    move again
+}
+pub fn glue_again_mut<T: std.Portable>(r: RefMut<T>) -> std.sync.Shared<std.sync.Mutex<T>> { locked_share<T>(r.shard, r.key) }
+
+// Counting shares is what limits how fast threads can read one value, since they all write
+// to its count. So a value that is only read has two: threads that read it often each
+// get an outer share of their own, and count on that.
+
+/// The same value behind another outer share.
+pub fn glue_apart<T: std.Portable + std.Shareable>(s: std.sync.Shared<std.sync.Shared<T>>) -> std.sync.Shared<std.sync.Shared<T>> {
+    std.sync.Shared.with(s, |inner| std.sync.Shared.new(inner.share()))
+}
+pub fn glue_release<T: std.Portable + std.Shareable>(move s: std.sync.Shared<std.sync.Shared<T>>) {
+    std.sync.Shared.release_with(move s, |move inner| std.sync.Shared.release(move inner))
+}
+/// Puts the value in one more shard.
+pub fn glue_spread<T: std.Portable + std.Shareable>(shard: u64, key: u64, to: u64) -> u64 {
+    let s = plain_share<T>(shard, key)
+    let mine = glue_apart(s)
+    glue_release(move s)
+    glue_keep<std.sync.Shared<T>>(to, move mine, box_key<std.sync.Shared<T>>())
+}
+/// Runs `f` with the value locked. Without `wait` it gives up if another call has the lock.
+pub fn glue_hold<T: std.Portable, R>(s: std.sync.Shared<std.sync.Mutex<T>>, wait: bool, f: |mut T| -> R) -> Option<R> {
+    if wait { .Some(std.sync.Shared.with_mutex(s, f)) } else { std.sync.Shared.try_with_mutex(s, f) }
+}
+
+// Blood allows about 65,000 boxes, so each holds many values. Every use of a box checks a
+// hash of the type inside. The compiler does not always work that hash out in advance, and
+// it costs more than the rest of a call, so generated code keeps it in a constant.
+
+pub fn box_key<T: ?Discard + std.Portable + std.Shareable>() -> std.hot.BoxKey<std.SlotMap<std.sync.Shared<T>>> {
+    std.hot.box_key<std.SlotMap<std.sync.Shared<T>>>()
+}
+pub fn glue_shard<T: ?Discard + std.Portable + std.Shareable>(box: std.hot.BoxKey<std.SlotMap<std.sync.Shared<T>>>) -> u64 {
+    match move std.hot.try_box_new_shared_with_key(std.SlotMap.new<std.sync.Shared<T>>(), box) {
+        .Ok(raw) => raw
+        .Err(m) => {
+            sink(m.into_values())
+            0
+        }
+    }
+}
+pub fn glue_keep<T: ?Discard + std.Portable + std.Shareable>(shard: u64, move s: std.sync.Shared<T>, box: std.hot.BoxKey<std.SlotMap<std.sync.Shared<T>>>) -> u64 {
+    let (lease, m) = move open<T>(shard, box)
+    let key = m.insert(move s)
+    std.hot.box_restore(move lease, move m)
+    key.raw()
+}
+pub fn glue_share<T: ?Discard + std.Portable + std.Shareable>(shard: u64, key: u64, box: std.hot.BoxKey<std.SlotMap<std.sync.Shared<T>>>) -> Option<std.sync.Shared<T>> {
+    let .Some(k) = std.SlotMap.Key.from_raw<std.sync.Shared<T>>(key) else { return .None }
+    let (lease, m) = move open<T>(shard, box)
+    let mine: Option<std.sync.Shared<T>> = match m.get_view(k) { .Some(s) => .Some(s.share()), .None => .None }
+    std.hot.box_restore(move lease, move m)
+    move mine
+}
+pub fn glue_take<T: ?Discard + std.Portable + std.Shareable>(shard: u64, key: u64, box: std.hot.BoxKey<std.SlotMap<std.sync.Shared<T>>>) -> Option<std.sync.Shared<T>> {
+    let .Some(k) = std.SlotMap.Key.from_raw<std.sync.Shared<T>>(key) else { return .None }
+    let (lease, m) = move open<T>(shard, box)
+    let s = m.remove(k)
+    std.hot.box_restore(move lease, move m)
+    move s
+}
+priv fn open<T: ?Discard + std.Portable + std.Shareable>(shard: u64, box: std.hot.BoxKey<std.SlotMap<std.sync.Shared<T>>>) -> (std.hot.BoxLease<std.SlotMap<std.sync.Shared<T>>>, std.SlotMap<std.sync.Shared<T>>) {
+    while true {
+        match move std.hot.try_box_lease<std.SlotMap<std.sync.Shared<T>>>(shard, box) {
+            .Claimed(open) => { return move open }
+            .Busy => { }
+            .Invalid => { return stale() }
+        }
+    }
+    stale()
+}
+
+priv fn stale<T: ?Discard>() -> T {
+    assert false
+    stale<T>()
+}
+// Uses up an empty list. A list of shares cannot simply be dropped.
+priv fn sink<T: ?Discard>(move v: Vec<T>) { v.drain_with { move x => never(move x) } }
+priv fn never<T: ?Discard>(move x: T) {
+    assert false
+    never(move x)
+}

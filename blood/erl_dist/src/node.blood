@@ -1,0 +1,639 @@
+namespace erl_dist
+// A node: its connections to others, and the mailboxes that messages come in to.
+//
+// Each connection has a task that reads and one that writes. What they share is the `Desk`, and
+// nothing waits for the network while it holds that.
+
+const SECOND: u64 = 1_000_000_000
+/// How long a connection may be silent on our side. A node gives up on one after about a minute.
+const TICK_SECONDS: u64 = 10
+/// How long the other side may be. Erlang says something every 15 seconds, unless its `net_ticktime` was raised.
+const SILENCE_SECONDS: u64 = 150
+const HANDSHAKE_SECONDS: i64 = 10
+/// How often to look for scopes of `:pg` that started after the connection.
+const DISCOVER_SECONDS: u64 = 2
+/// How many frames can wait for a slow node before those who send have to wait too.
+const WAITING_FRAMES: u64 = 256
+const LONGEST_WAIT: u64 = 30
+
+/// What comes in to a [[Mailbox]].
+@derive(Show)
+pub enum Mail {
+    /// From `GenServer.call/3`. Answer it with [[Node.reply]].
+    Call { from: Caller, request: Term },
+    /// From `GenServer.cast/2`.
+    Cast(Term),
+    /// From `send/2`, or anything else.
+    Info(Term),
+    /// A process that we monitor has ended, or the connection to its node has.
+    Down { reference: Ref, reason: Term },
+    /// `Process.exit/2`, or the end of a process that is linked to this one.
+    Exit { from: Term, reason: Term },
+    /// For those who asked with [[Node.watch_nodes]].
+    NodeUp(str),
+    NodeDown(str),
+    /// Processes joined or left a group that we watch with [[Node.monitor_group]] or [[Node.monitor_scope]].
+    Joined { reference: Ref, group: Term, processes: Vec<Process> },
+    Left { reference: Ref, group: Term, processes: Vec<Process> },
+}
+/// Who waits for an answer.
+@derive(Show)
+pub struct Caller { priv from: Vec<Term> }
+
+/// A process, here or on another node: a name there, a pid, or the alias of a call.
+@derive(Show)
+pub struct Process { node: str, priv to: Term }
+/// The process called `name` on `node`, as `{name, node}` in Elixir.
+pub fn named(name: str, node: str) -> Process { Process { node: node.clone(), to: atom(name) } }
+/// Its pid, or `{name, node}`, to put in a message.
+pub fn Process.term(p: Process) -> Term { match p.to { .Atom(_) => tuple([p.to.clone(), atom(p.node)]), _ => p.to.clone() } }
+/// The process behind a pid that came in a message.
+pub fn Process.of(t: Term) -> Option<Process> {
+    match t {
+        .Pid(p) => .Some(Process { node: p.node.clone(), to: t.clone() })
+        .Ref(r) => .Some(Process { node: r.node.clone(), to: t.clone() })
+        _ => .None
+    }
+}
+
+/// Where the messages for one name or pid of this node wait. Close it with [[Node.unregister]].
+pub struct Mailbox { priv id: u32, priv pid: Pid, priv mail: std.sync.Channel<Mail> }
+/// The node has stopped.
+@derive(Show)
+pub struct Stopped {}
+/// The pid that others can send to.
+pub fn Mailbox.pid(m: Mailbox) -> Term { .Pid(m.pid.clone()) }
+/// Waits for the next message.
+pub fn Mailbox.receive(m: Mailbox) -> Mail fails { Stopped } {
+    try { m.mail.recv()? } catch { std.sync.ChannelClosed => fail Stopped {} }
+}
+/// The next message, if one comes within `ms` milliseconds.
+pub fn Mailbox.receive_within(m: Mailbox, ms: u64) -> Option<Mail> fails { Stopped } {
+    if move m.mail.recv_timeout(ms * 1_000_000) is .Ok(x) { return .Some(move x) }
+    if m.mail.is_closed() { fail Stopped {} }
+    .None
+}
+
+/// Someone who wants to hear when one of our processes ends.
+struct Watcher { peer: u64, from: Term, reference: Option<Ref>, asked: Term }
+linear struct Slot { id: u32, name: Option<str>, pid: Pid, nodes: bool, watchers: Vec<Watcher>, into: std.sync.Sink<Mail> }
+/// A process elsewhere that one of ours watches.
+struct Watched { reference: Ref, peer: u64, slot: u32 }
+linear struct Peer { id: u64, node: str, out: std.sync.Sink<Vec<u8>> }
+/// A connection that is being made. One that is `dropped` gives way to one from the other side.
+struct Pending { id: u64, node: str, inbound: bool, dropped: bool }
+struct Wanted { address: Address, once: bool, next: u64, wait: u64, said: str }
+linear struct Desk { slots: Vec<Slot>, peers: Vec<Peer>, pending: Vec<Pending>, watched: Vec<Watched>, wanted: Vec<Wanted> }
+
+linear enum Work { Came(std.os.Fd), Dial(Address) }
+
+/// A node of an Erlang cluster. Tasks can share it. It must be freed with [[Node.close]].
+pub struct Node {
+    priv me: Local
+    priv settings: Settings
+    /// The port of epmd.
+    priv epmd: u16
+    priv door: Option<std.os.Fd>
+    /// The port that nodes come in on, or 0.
+    port: u16
+    priv made: std.sync.Atomic<u64>
+    priv over: std.sync.Atomic<bool>
+    priv desk: std.sync.Mutex<Desk>
+    /// See `groups.blood`. Whoever holds the desk must not wait for this one.
+    priv scopes: std.sync.Mutex<Vec<Scope>>
+    priv has_scopes: std.sync.Atomic<bool>
+    /// Connections to make, which tasks take over through `taken`. The bell says that there are some.
+    priv work: std.sync.Channel<Work>
+    priv taken: std.sync.Channel<Work>
+    priv bell: std.sync.Channel<()>
+}
+
+// -- its life ----------------------------------------------------------------
+
+/// Makes a node, which lets others in once [[Node.serve]] runs.
+pub fn Node.start(move settings: Settings) -> Node needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process } fails { DistError } {
+    std.sys.Process.ignore_sigpipe()
+    let cookie = settings.find_cookie()?
+    let epmd = settings.find_epmd()?
+    let me = Local.new(settings.name, cookie, settings.visible)?
+    if settings.max_nodes == 0 { fail .Protocol("max_nodes must be above 0") }
+    let wanted: Vec<Wanted> = []
+    for to in settings.connect { wanted.push(Wanted { address: Address.parse(to)?, once: false, next: 0, wait: 1, said: "" }) }
+    for q in settings.dns { if !is_node_name(q) { fail .Protocol("DNS is asked for name@query, not `$q`") } }
+    let _ = split_port(settings.gossip_to)?
+    let (door, port) = open_door(settings.listen)?
+    let desk = Desk { slots: Vec.new_linear<Slot>(), peers: Vec.new_linear<Peer>(), pending: [], watched: [], wanted: move wanted }
+    Node {
+        me: move me, settings: move settings, epmd, door: move door, port, made: std.sync.Atomic.new(1u64), over: std.sync.Atomic.new(false)
+        desk: std.sync.Mutex.new(move desk), scopes: std.sync.Mutex.new(Vec.new<Scope>()), has_scopes: std.sync.Atomic.new(false), work: std.sync.Channel.new(64)
+        taken: std.sync.Channel.unbounded<Work>(), bell: std.sync.Channel.new(1)
+    }
+}
+fn open_door(listen: Option<str>) -> (Option<std.os.Fd>, u16) needs { std.sys.Net } fails { DistError } {
+    let .Some(text) = listen else { return (.None, 0) }
+    let at = try { std.sys.SocketAddr.parse(text)? } catch { std.Malformed { .. } => fail .Protocol("a node listens on IP:PORT, not `$text`") }
+    let fd = try { std.sys.Net.listen(at, std.sys.ListenOptions {})? } catch { e => fail .Io("cannot listen on $text: ${e.kind}") }
+    let port: u16 = try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError { .. } => 0 }
+    (.Some(move fd), port)
+}
+fn split_port(text: str) -> (str, u16) fails { DistError } {
+    let .Some(colon) = find(text, ":") else { fail .Protocol("gossip goes to IP:PORT, not `$text`") }
+    (text[0..colon].clone(), port_number(text[colon + 1..text.len()])?)
+}
+/// The name of this node.
+pub fn Node.name(n: Node) -> str { n.me.name.clone() }
+
+/// Keeps the connections, until [[Node.stop]] or its task is cancelled. Run it beside your own
+/// code: `all { serve(node), node.serve() }`.
+pub fn Node.serve(n: Node) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        let known = fork { if n.settings.epmd && n.port != 0 {
+            let short = n.me.name.split("@")[0]
+            stay_known(n.epmd, short, n.port)
+        } }
+        let entry = fork { n.let_in() }
+        let search = fork { n.look_up() }
+        let talk = fork {
+            // `start` has made sure that it can be split.
+            let (group, port): (str, u16) = try { split_port(n.settings.gossip_to)? } catch { _ => ("", 0u16) }
+            gossip(n.settings.gossip, group, port, n.me, { name => n.want(name) })
+        }
+        // One task for each connection that is there or being made.
+        let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let looked = std.sys.Clock.now()
+        while !n.stopping() && !std.tasks.CancelToken.is_cancelled(token) {
+            n.dial_wanted()
+            if std.sys.Clock.now() > looked + DISCOVER_SECONDS * SECOND {
+                looked = std.sys.Clock.now()
+                n.discover()
+            }
+            let _ = n.bell.recv_timeout(200_000_000)
+            while n.work.len() > 0 && crew.len_linear() < n.settings.max_nodes {
+                match move n.work.try_recv() {
+                    .Ok(w) => {
+                        // Tasks take what they work on from here, since it cannot be copied to them.
+                        if move n.taken.send(move w) is .Err(e) { match move e { .Full { item } => drop_work(move item), .Closed { item } => drop_work(move item) } }
+                        crew.push_linear(fork { n.work_on() })
+                    }
+                    .Err(_) => {}
+                }
+            }
+            let i: u64 = 0
+            while i < crew.len_linear() {
+                if std.tasks.Task.is_finished(crew[i]) {
+                    if move crew.try_remove(i) is .Some(t) { std.tasks.Task.join_ok(move t) }
+                } else { i += 1 }
+            }
+        }
+        std.tasks.CancelToken.cancel(token)
+        Vec.drain_with(move crew, { move t => std.tasks.Task.join_ok(move t) })
+        std.tasks.Task.join_ok(move known)
+        std.tasks.Task.join_ok(move entry)
+        std.tasks.Task.join_ok(move search)
+        std.tasks.Task.join_ok(move talk)
+    }
+}
+fn Node.work_on(n: Node) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if move n.taken.try_recv() is .Ok(job) {
+        match move job {
+            .Came(fd) => n.meet(move fd)
+            .Dial(address) => n.dial(address)
+        }
+    }
+}
+fn Node.stopping(n: Node) -> bool { n.over.load(.Relaxed) }
+/// Ends [[Node.serve]], and every wait for a message.
+pub fn Node.stop(n: Node) {
+    n.over.store(true, .Relaxed)
+    n.desk.with { mut d => for s in d.slots { s.into.close() } }
+}
+/// Frees the node, after [[Node.serve]] has returned.
+pub fn Node.close(move n: Node) needs { std.sys.Net } {
+    let Node { door, desk, scopes, work, taken, bell, .. } = move n
+    let _ = std.sync.Mutex.into_inner(move scopes)
+    if move door is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    let Desk { slots, peers, .. } = std.sync.Mutex.into_inner(move desk)
+    Vec.drain_with(move slots, { move s => { let Slot { into, .. } = move s; std.sync.Sink.release(move into) } })
+    Vec.drain_with(move peers, { move p => { let Peer { out, .. } = move p; std.sync.Sink.release(move out) } })
+    std.sync.Channel.close_drain(move work, { move w => drop_work(move w) })
+    std.sync.Channel.close_drain(move taken, { move w => drop_work(move w) })
+    std.sync.Channel.release(move bell)
+}
+
+// -- mailboxes ---------------------------------------------------------------
+
+/// A mailbox that others reach by name, as `{name, node}`. Fails if the name is taken.
+pub fn Node.register(n: Node, name: str) -> Mailbox fails { DistError } {
+    let taken = n.desk.with { mut d => d.slots.view_linear().any({ s => s.name == .Some(name.clone()) }) }
+    if taken || name == "net_kernel" { fail .Refused("$name is registered already") }
+    n.open_box(.Some(name.clone()))
+}
+/// A mailbox without a name, which others reach by its [[Mailbox.pid]].
+pub fn Node.mailbox(n: Node) -> Mailbox { n.open_box(.None) }
+
+fn Node.open_box(n: Node, move name: Option<str>) -> Mailbox {
+    let id = n.made.fetch_add(1, .Relaxed).to_u32()
+    let pid = Pid { node: n.me.name.clone(), id, serial: 0, creation: n.me.creation }
+    let mail: std.sync.Channel<Mail> = std.sync.Channel.unbounded<Mail>()
+    n.desk.with { mut d =>
+        d.slots.push_linear(Slot { id, name: move name, pid: pid.clone(), nodes: false, watchers: [], into: mail.sink() })
+    }
+    if n.stopping() { mail.close() }
+    Mailbox { id, pid: move pid, mail: move mail }
+}
+/// Closes a mailbox. Those who monitor it hear that it ended with this reason, such as `atom("normal")`.
+pub fn Node.unregister(n: Node, move m: Mailbox, reason: Term) {
+    let Mailbox { id, pid, mail } = move m
+    n.leave_all(id, .Pid(pid.clone()))
+    let watchers = n.desk.with { mut d =>
+        d.watched.retain({ w => w.slot != id })
+        let gone: Vec<Watcher> = []
+        if d.slots.find_index({ s => s.id == id }) is .Some(at) {
+            if move d.slots.try_remove(at) is .Some(slot) {
+                let Slot { watchers, into, .. } = move slot
+                std.sync.Sink.release(move into)
+                gone = move watchers
+            }
+        }
+        gone
+    }
+    for w in watchers { let _ = n.push(w.peer, ended(w.asked, w.from, w.reference, reason)) }
+    std.sync.Channel.release(move mail)
+}
+/// From now on the mailbox gets a `.NodeUp` and a `.NodeDown` for each node, and first a `.NodeUp`
+/// for those that are connected.
+pub fn Node.watch_nodes(n: Node, m: Mailbox) {
+    n.desk.with { mut d =>
+        for i in 0..d.slots.len_linear() { if d.slots[i].id == m.id {
+            d.slots[i].nodes = true
+            for p in d.peers { let _ = d.slots[i].into.send(.NodeUp(p.node.clone())) }
+        } }
+    }
+}
+/// The nodes that are connected.
+pub fn Node.nodes(n: Node) -> Vec<str> { n.desk.with { mut d => d.peers.map({ p => p.node.clone() }) } }
+
+// -- sending -----------------------------------------------------------------
+
+/// Sends to a connection, after waiting for room if there is much to send. Says whether it was there.
+fn Node.push(n: Node, peer: u64, move frame: Vec<u8>) -> bool {
+    let sink = n.desk.with { mut d =>
+        if d.peers.find_index({ p => p.id == peer }) is .Some(at) { Option.Some(d.peers[at].out.share()) } else { Option.None }
+    }
+    let .Some(out) = move sink else { return false }
+    let sent = out.send(move frame).is_ok()
+    std.sync.Sink.release(move out)
+    sent
+}
+fn Node.peer(n: Node, node: str) -> u64 fails { DistError } {
+    let id = n.desk.with { mut d => if d.peers.find_index({ p => p.node == node }) is .Some(at) { d.peers[at].id } else { 0 } }
+    if id == 0 { fail .NotConnected(node.clone()) }
+    id
+}
+/// Sends a message, as `send/2` does. As there, nobody says whether the process exists.
+pub fn Node.send(n: Node, to: Process, message: Term) fails { DistError } {
+    if to.node == n.me.name { let _ = n.deliver(to.to, mail_of(message)); return }
+    if !n.push(n.peer(to.node)?, message_to(n.me, to.to, message)) { fail .NotConnected(to.node.clone()) }
+}
+/// Sends what `handle_cast/2` of a `GenServer` gets.
+pub fn Node.cast(n: Node, to: Process, message: Term) fails { DistError } {
+    n.send(to, .Tuple([atom("$$gen_cast"), message.clone()]))?
+}
+/// Answers a `.Call`. If the caller is gone, nothing happens.
+pub fn Node.reply(n: Node, to: Caller, answer: Term) {
+    let address = reply_address(to.from)
+    let .Some(p) = Process.of(address) else { return }
+    let _ = try n.send(p, .Tuple([to.from[1].clone(), answer.clone()]))
+}
+/// Monitors a process elsewhere. The mailbox gets one `.Down` with this reference when the
+/// process ends, does not exist, or cannot be reached any more.
+pub fn Node.monitor(n: Node, m: Mailbox, who: Process) -> Ref fails { DistError } {
+    if who.node == n.me.name { fail .Refused("a monitor is for processes of other nodes") }
+    let peer = n.peer(who.node)?
+    let r = n.reference()
+    if !n.watch(peer, m.id, m.pid(), who.to, r) { fail .NotConnected(who.node.clone()) }
+    r
+}
+/// Says whether the connection was there.
+fn Node.watch(n: Node, peer: u64, slot: u32, own: Term, who: Term, r: Ref) -> bool {
+    n.desk.with { mut d => d.watched.push(Watched { reference: r.clone(), peer, slot }) }
+    let sent = n.push(peer, frame(.Tuple([.Int(19), own.clone(), who.clone(), .Ref(r.clone())]), .None))
+    if !sent { n.desk.with { mut d => d.watched.retain({ w => w.reference != r }) } }
+    sent
+}
+/// Ends a monitor.
+pub fn Node.demonitor(n: Node, m: Mailbox, who: Process, r: Ref) {
+    n.desk.with { mut d => d.watched.retain({ w => w.reference != r }) }
+    let peer = try { n.peer(who.node)? } catch { _ => return }
+    let _ = n.push(peer, frame(.Tuple([.Int(20), m.pid(), who.to.clone(), .Ref(r.clone())]), .None))
+}
+fn Node.reference(n: Node) -> Ref {
+    let made = n.made.fetch_add(1, .Relaxed)
+    Ref { node: n.me.name.clone(), creation: n.me.creation, words: [(made & 0x3FFFF).to_u32(), ((made >> 18) & 0xFFFFFFFF).to_u32(), 0] }
+}
+
+/// `GenServer.call/3`: sends a request to a process, and waits up to `ms` milliseconds for its answer.
+pub fn Node.call(n: Node, to: Process, request: Term, ms: u64) -> Term needs { std.sys.Clock } fails { DistError } {
+    let own = n.mailbox()
+    let answer = try n.ask(own, to, request, ms)
+    n.unregister(move own, atom("normal"))
+    answer?
+}
+fn Node.ask(n: Node, own: Mailbox, to: Process, request: Term, ms: u64) -> Term needs { std.sys.Clock } fails { DistError } {
+    let here = to.node == n.me.name
+    let r = if here { n.reference() } else { n.monitor(own, to)? }
+    let tag = Term.Ref(r.clone())
+    n.send(to, .Tuple([atom("$$gen_call"), .Tuple([own.pid(), tag.clone()]), request.clone()]))?
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while true {
+        let now = std.sys.Clock.now()
+        let left = if now < end { (end - now + 999_999) / 1_000_000 } else { 0 }
+        let next: Option<Mail> = if left == 0 { .None } else { try { own.receive_within(left)? } catch { Stopped { .. } => fail .Closed } }
+        let .Some(mail) = move next else {
+            if !here { n.demonitor(own, to, r) }
+            fail .Timeout
+        }
+        match mail {
+            .Info(message) => if message.as_tuple(2) is .Some(parts) { if parts[0] == tag {
+                if !here { n.demonitor(own, to, r) }
+                return parts[1].clone()
+            } }
+            .Down { reason, .. } => fail .Down(reason.clone())
+            _ => {}
+        }
+    }
+    fail .Closed
+}
+/// Runs a function of an Erlang or Elixir node, as `:rpc.call/5` does. Elixir's modules have `Elixir.` before their name.
+pub fn Node.rpc(n: Node, node: str, module: str, function: str, move args: Vec<Term>, ms: u64) -> Term needs { std.sys.Clock } fails { DistError } {
+    n.call(named("rex", node), .Tuple([atom("call"), atom(module), atom(function), .List(move args), atom("user")]), ms)?
+}
+
+// -- what comes in -----------------------------------------------------------
+
+fn mail_of(message: Term) -> Mail {
+    if message.as_tuple(3) is .Some(m) { if m[0].is_atom("$$gen_call") { if m[1].as_tuple(2) is .Some(from) {
+        return .Call { from: Caller { from: from.clone() }, request: m[2].clone() }
+    } } }
+    if message.as_tuple(2) is .Some(m) { if m[0].is_atom("$$gen_cast") { return .Cast(m[1].clone()) } }
+    .Info(message.clone())
+}
+fn Slot.is_for(s: Slot, to: Term) -> bool {
+    match to {
+        .Atom(name) => if s.name is .Some(own) { own == name } else { false }
+        .Pid(p) => p == s.pid
+        _ => false
+    }
+}
+/// Puts it in the mailbox of one of our processes. Says whether there is one.
+fn Node.deliver(n: Node, to: Term, move mail: Mail) -> bool {
+    n.desk.with { mut d =>
+        if d.slots.find_index({ s => s.is_for(to) }) is .Some(at) { d.slots[at].into.send(move mail).is_ok() } else { false }
+    }
+}
+
+fn Node.take(n: Node, peer: u64, b: [u8]) fails { DistError } {
+    match read_frame(n.me, b)? {
+        .Message { to, message } => if !n.for_scope(peer, to, message) { let _ = n.deliver(to, mail_of(message)) }
+        .Exit { from, to, reason } => { let _ = n.deliver(to, .Exit { from: from.clone(), reason: reason.clone() }) }
+        .Down { reference, reason } => {
+            n.scope_ended(reference)
+            n.desk.with { mut d => if d.watched.find_index({ w => w.reference == reference && w.peer == peer }) is .Some(at) {
+                let slot = d.watched[at].slot
+                let _ = d.watched.try_remove(at)
+                tell_slot(d, slot, .Down { reference: reference.clone(), reason: reason.clone() })
+            } }
+        }
+        .Watch { from, to, reference } => {
+            let there = n.desk.with { mut d =>
+                let at = d.slots.find_index({ s => s.is_for(to) })
+                if at is .Some(i) { d.slots[i].watchers.push(Watcher { peer, from: from.clone(), reference: reference.clone(), asked: to.clone() }) }
+                at.is_some()
+            }
+            if !there { let _ = n.push(peer, ended(to, from, reference, atom("noproc"))) }
+        }
+        .Unwatch { from, reference } => {
+            n.desk.with { mut d => for i in 0..d.slots.len_linear() {
+                d.slots[i].watchers.retain({ w => w.peer != peer || w.from != from || w.reference != reference })
+            } }
+            if reference.is_none() { if unlinked(b) is .Some(f) { let _ = n.push(peer, f.clone()) } }
+        }
+        .Other(answer) => if answer is .Some(f) { let _ = n.push(peer, f.clone()) }
+    }
+}
+fn tell_slot(d: Desk, id: u32, move mail: Mail) {
+    if d.slots.find_index({ s => s.id == id }) is .Some(at) { let _ = d.slots[at].into.send(move mail) }
+}
+fn tell_nodes(d: Desk, up: bool, node: str) {
+    for s in d.slots { if s.nodes { let _ = s.into.send(if up { .NodeUp(node.clone()) } else { .NodeDown(node.clone()) }) } }
+}
+
+// -- connections -------------------------------------------------------------
+
+fn Node.let_in(n: Node) needs { std.sys.Net, std.tasks.Tasks } {
+    let .Some(door) = n.door else { return }
+    while !n.stopping() {
+        match move (try std.sys.Net.accept(door)) {
+            .Ok(fd) => {
+                if move n.work.send(.Came(move fd)) is .Err(e) {
+                    match move e { .Full { item } => drop_work(move item), .Closed { item } => drop_work(move item) }
+                    return
+                }
+                let _ = n.bell.try_send(())
+            }
+            // Too many open files, most likely. Some will close.
+            .Err(_) => try { std.tasks.sleep(std.time.seconds(1))? } catch { std.tasks.Cancelled => return }
+        }
+    }
+}
+fn drop_work(move w: Work) needs { std.sys.Net } { match move w { .Came(fd) => std.sys.Net.close_quiet(move fd), .Dial(_) => {} } }
+
+/// Asks DNS now and then which nodes there are.
+fn Node.look_up(n: Node) needs { std.sys.Dns, std.tasks.Tasks } {
+    if n.settings.dns.len() == 0 { return }
+    while !n.stopping() {
+        for q in n.settings.dns {
+            let parts = q.split("@")
+            // Also when there is no answer, since DNS can be away for a while.
+            let found = try { std.sys.Dns.resolve(parts[1])? } catch { _ => Vec.new<str>() }
+            for ip in found { n.want("${parts[0]}@$ip") }
+        }
+        try { std.tasks.sleep(std.time.seconds(5))? } catch { std.tasks.Cancelled => return }
+    }
+}
+/// Connects to a node that was found, unless it is connected. This is tried once: whoever found it finds it again.
+fn Node.want(n: Node, node: str) {
+    if node == n.me.name { return }
+    let address = try { Address.parse(node)? } catch { _ => return }
+    n.desk.with { mut d =>
+        if d.wanted.len() < 10_000 && !d.wanted.any({ w => w.address.node == address.node }) {
+            d.wanted.push(Wanted { address: address.clone(), once: true, next: 0, wait: 1, said: "" })
+        }
+    }
+}
+/// Connects to a node now, as `Node.connect/1` does, but does not wait for it. A `.NodeUp` tells when it is there.
+pub fn Node.connect(n: Node, node: str) fails { DistError } { let _ = Address.parse(node)?; n.want(node) }
+
+/// Starts to dial those that are wanted and not connected.
+fn Node.dial_wanted(n: Node) needs { std.sys.Clock, std.sys.Net } {
+    let now = std.sys.Clock.now() / SECOND
+    let due = n.desk.with { mut d =>
+        let out: Vec<Address> = []
+        for i in 0..d.wanted.len() {
+            let node = d.wanted[i].address.node.clone()
+            let busy = node == n.me.name || d.peers.find_index({ p => p.node == node }).is_some() || d.pending.any({ p => p.node == node })
+            if busy { d.wanted[i].wait = 1 }
+            else if d.wanted[i].next <= now {
+                out.push(d.wanted[i].address.clone())
+                d.wanted[i].next = now + d.wanted[i].wait
+                d.wanted[i].wait = std.num.min(d.wanted[i].wait * 2, LONGEST_WAIT)
+            }
+        }
+        out
+    }
+    for a in due { if move n.work.try_send(.Dial(a.clone())) is .Err(e) { match move e { .Full { item } => drop_work(move item), .Closed { item } => drop_work(move item) } } }
+}
+
+fn Node.begin(n: Node, node: str, inbound: bool) -> u64 {
+    let id = n.made.fetch_add(1, .Relaxed)
+    n.desk.with { mut d => d.pending.push(Pending { id, node: node.clone(), inbound, dropped: false }) }
+    id
+}
+fn Node.gave_way(n: Node, id: u64) -> bool { n.desk.with { mut d => !d.pending.any({ p => p.id == id && !p.dropped }) } }
+fn Node.is_up(n: Node, node: str) -> bool { n.desk.with { mut d => d.peers.find_index({ p => p.node == node }).is_some() } }
+
+/// Connects to a node and serves the connection until it ends.
+fn Node.dial(n: Node, a: Address) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let already = n.desk.with { mut d => d.peers.find_index({ p => p.node == a.node }).is_some() || d.pending.any({ p => p.node == a.node }) }
+    if already { return }
+    let id = n.begin(a.node, false)
+    let why = try {
+        let port = a.port ?? epmd_port(n.epmd, a.short, a.host)?
+        let fd = open(a.host, port)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        let go = try { with_timeout(std.time.seconds(HANDSHAKE_SECONDS)) { n.introduce(fd, a.node, id)? } } catch { std.tasks.Timeout => fail DistError.Timeout, _ => ? }
+        if go { n.talk(move fd, a.node, id) } else { std.sys.Net.close_quiet(move fd) }
+        ""
+    } catch { e => "$e" }
+    n.desk.with { mut d =>
+        d.pending.retain({ p => p.id != id })
+        for i in 0..d.wanted.len() { if d.wanted[i].address.node == a.node {
+            // The same reason once, and not every half a minute.
+            if why != "" && d.wanted[i].said != why { std.sys.Stdio.eprintln("node: cannot connect to ${a.node}: $why") }
+            d.wanted[i].said = why.clone()
+        } }
+        d.wanted.retain({ w => !w.once || w.address.node != a.node })
+    }
+}
+/// The handshake of the side that dials. False if the other side has a better connection.
+fn Node.introduce(n: Node, fd: std.os.Fd, node: str, id: u64) -> bool needs { std.sys.Net, std.sys.Random } fails { DistError } {
+    send_short(fd, greeting(n.me, .None))?
+    match read_status(fd)? {
+        "ok" | "ok_simultaneous" => {}
+        // Both sides dialled, and theirs is the one that counts.
+        "nok" => return false
+        // It thinks that we are connected. That is so if its own call came through just now, and
+        // otherwise it has not noticed yet that an older connection is gone.
+        "alive" => {
+            let old = !n.is_up(node) && !n.gave_way(id)
+            send_status(fd, if old { "true" } else { "false" })?
+            if !old { return false }
+        }
+        other => fail .Refused("it answered `$other`")
+    }
+    prove(n.me, fd, node)?
+    !n.gave_way(id)
+}
+/// Lets in a node that dialled us, and serves the connection until it ends.
+fn Node.meet(n: Node, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let id = n.made.fetch_add(1, .Relaxed)
+    let node = try { with_timeout(std.time.seconds(HANDSHAKE_SECONDS)) { n.welcome(fd, id)? } } catch {
+        std.tasks.Timeout => { std.sys.Stdio.eprintln("node: turned a connection away: it did not say who it is"); .None }
+        e => { std.sys.Stdio.eprintln("node: turned a connection away: $e"); .None }
+    }
+    if node is .Some(name) { n.talk(move fd, name, id) } else { std.sys.Net.close_quiet(move fd) }
+    n.desk.with { mut d => d.pending.retain({ p => p.id != id }) }
+}
+/// The handshake of the side that was dialled. It returns the name of the other node, or nothing if our own call to it counts.
+fn Node.welcome(n: Node, fd: std.os.Fd, id: u64) -> Option<str> needs { std.sys.Net, std.sys.Random } fails { DistError } {
+    let peer = read_greeting(read_short(fd)?, false)?
+    if !is_node_name(peer.name) || peer.name == n.me.name { fail .Refused("it calls itself `${peer.name}`") }
+    // If both dial at once, the call of the node with the greater name counts, as in Erlang.
+    let status = n.desk.with { mut d =>
+        let up = d.peers.find_index({ p => p.node == peer.name }).is_some()
+        let ours = d.pending.find_index({ p => p.node == peer.name && !p.inbound && !p.dropped })
+        if ours.is_some() && !up && n.me.name > peer.name { "nok" } else {
+            if ours is .Some(at) { d.pending[at].dropped = true }
+            d.pending.push(Pending { id, node: peer.name.clone(), inbound: true, dropped: false })
+            if up { "alive" } else if ours.is_some() { "ok_simultaneous" } else { "ok" }
+        }
+    }
+    send_status(fd, status)?
+    if status == "nok" { return .None }
+    if status == "alive" { if read_status(fd)? != "true" { return .None } }
+    check(n.me, fd, peer.name)?
+    .Some(peer.name.clone())
+}
+
+/// Serves one connection until it ends.
+fn Node.talk(n: Node, move fd: std.os.Fd, node: str, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(WAITING_FRAMES)
+    n.desk.with { mut d =>
+        // The other side has given up an older one, or never knew that it was lost.
+        if d.peers.find_index({ p => p.node == node }) is .Some(at) { drop_peer(mut d, d.peers[at].id) }
+        d.pending.retain({ p => p.id != id })
+        d.peers.push_linear(Peer { id, node: node.clone(), out: out.sink() })
+        tell_nodes(d, true, node)
+    }
+    n.discover()
+    let heard: std.sync.Atomic<u64> = std.sync.Atomic.new(std.sys.Clock.now())
+    scope {
+        let token = std.tasks.scope_token()
+        let writer = fork {
+            while true {
+                let next: Option<Vec<u8>> = match move out.recv_timeout(TICK_SECONDS * SECOND) {
+                    .Ok(f) => .Some(move f)
+                    .Err(e) => if e == .Timeout { .Some(TICK.to_vec()) } else { .None }
+                }
+                let .Some(frame) = move next else { break }
+                if (try std.sys.Net.send(fd, frame)).is_err() { break }
+            }
+            std.tasks.CancelToken.cancel(token)
+        }
+        let reader = fork {
+            let buf = std.bytes.Bytes.new()
+            try { while true {
+                let b = next_frame(fd, mut buf)?
+                heard.store(std.sys.Clock.now(), .Relaxed)
+                n.take(id, b)?
+            } } catch { _ => {} }
+            std.tasks.CancelToken.cancel(token)
+        }
+        while !std.tasks.CancelToken.wait_timeout(token, SECOND) {
+            // Read before the clock: the reader moves it on at any time.
+            let last = heard.load(.Relaxed)
+            let current = n.desk.with { mut d => d.peers.find_index({ p => p.id == id }).is_some() }
+            if n.stopping() || !current || std.sys.Clock.now() > last + SILENCE_SECONDS * SECOND { std.tasks.CancelToken.cancel(token) }
+        }
+        out.close()
+        std.tasks.Task.join_ok(move writer)
+        std.tasks.Task.join_ok(move reader)
+    }
+    n.desk.with { mut d => drop_peer(mut d, id) }
+    n.lost(id)
+    std.sync.Channel.release(move out)
+    std.sys.Net.close_quiet(move fd)
+}
+/// Forgets a connection, and tells those who care. Does nothing if that has happened already.
+fn drop_peer(mut d: Desk, id: u64) {
+    let .Some(at) = d.peers.find_index({ p => p.id == id }) else { return }
+    if move d.peers.try_remove(at) is .Some(peer) {
+        let Peer { node, out, .. } = move peer
+        std.sync.Sink.release(move out)
+        for w in d.watched { if w.peer == id { tell_slot(d, w.slot, .Down { reference: w.reference.clone(), reason: atom("noconnection") }) } }
+        d.watched.retain({ w => w.peer != id })
+        for i in 0..d.slots.len_linear() { d.slots[i].watchers.retain({ w => w.peer != id }) }
+        tell_nodes(d, false, node)
+    }
+}
